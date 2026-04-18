@@ -537,7 +537,7 @@ export default {
 					oTitleKey="title"
 					oIdKey="value"
 					:value="currentConfigMenu.minimum_reward_duration?.value"
-					:optionPreselect="currentConfigMenu.reward_needed_time?.option"
+					:optionPreselect="currentConfigMenu.minimum_reward_duration?.option"
 					:options="[
 						{ title: 'Hours', value: 60 * 60 * 1000 },
 						{ title: 'Days', value: 24 * 60 * 60 * 1000 },
