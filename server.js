@@ -400,36 +400,23 @@ async function init() {
 
     async function resetSeedingTrackerConfig() {
         try {
-            const dbo = await mongoConn();
-            const currentConfig = await dbo.collection('configs').findOne({ category: 'seeding_tracker' });
-
-            if (!currentConfig?.config) {
-                return;
-            }
-
-            const rewardNeededTime = currentConfig.config.reward_needed_time?.value || 0;
-            const seedingPlayerThreshold = currentConfig.config.seeding_player_threshold || 0;
-            const seedingStartPlayerCount = currentConfig.config.seeding_start_player_count || 0;
-
+            const currentConfig = await db.getConfigByCategory('seeding_tracker');
+            if (!currentConfig?.config) return;
+            const c = currentConfig.config;
+            const rewardNeededTime = c.reward_needed_time?.value || 0;
+            const seedingPlayerThreshold = c.seeding_player_threshold || 0;
+            const seedingStartPlayerCount = c.seeding_start_player_count || 0;
             if (rewardNeededTime === 0 && seedingPlayerThreshold > 100 && seedingStartPlayerCount === 0) {
                 const defaultConfig = {
                     reset_seeding_time: { value: 1, option: 86400000 },
                     reward_needed_time: { value: 1, option: 3600000 },
-                    reward_group_id: "",
-                    next_reset: "",
-                    seeding_player_threshold: 50,
-                    seeding_start_player_count: 2,
-                    reward_enabled: "false",
-                    discord_seeding_reward_channel: "",
-                    discord_seeding_score_channel: "",
-                    tracking_mode: "incremental",
-                    time_deduction: { value: 1, option: "perc_minute" },
+                    reward_group_id: '', next_reset: '', seeding_player_threshold: 50,
+                    seeding_start_player_count: 2, reward_enabled: 'false',
+                    discord_seeding_reward_channel: '', discord_seeding_score_channel: '',
+                    tracking_mode: 'incremental', time_deduction: { value: 1, option: 'perc_minute' },
                     minimum_reward_duration: { value: 1, option: 3600000 }
                 };
-                await dbo.collection('configs').updateOne(
-                    { category: 'seeding_tracker' },
-                    { $set: { config: defaultConfig } }
-                );
+                await db.upsertConfig('seeding_tracker', defaultConfig);
                 console.log('Reset seeding tracker config');
             }
         } catch (error) {
@@ -439,66 +426,31 @@ async function init() {
 
     async function fixSeedingTrackerRewardGroup() {
         try {
-            const dbo = await mongoConn();
-            const seedingConfig = await dbo.collection('configs').findOne({ category: 'seeding_tracker' });
-
+            const seedingConfig = await db.getConfigByCategory('seeding_tracker');
             const rewardGroupId = seedingConfig?.config?.reward_group_id;
-
-            let rewardGroup = null;
+            if (rewardGroupId === null || rewardGroupId === undefined) return;
             let needsReplacement = false;
+            let rewardGroup = null;
             let reason = '';
-
-            if (rewardGroupId === null || rewardGroupId === undefined) {
-                return;
-            }
-
-            if (rewardGroupId === '') {
-                needsReplacement = true;
-                reason = 'Empty reward_group_id';
-            }
-
+            if (rewardGroupId === '') { needsReplacement = true; reason = 'Empty reward_group_id'; }
             if (!needsReplacement) {
-                try {
-                    rewardGroup = await dbo.collection('groups').findOne({ _id: safeObjectID(rewardGroupId) });
-                } catch (err) {
-                    needsReplacement = true;
-                    reason = 'Invalid reward_group_id format';
+                rewardGroup = await db.getGroupById(rewardGroupId);
+                if (!rewardGroup) { needsReplacement = true; reason = 'Reward group deleted'; }
+            }
+            if (!needsReplacement) {
+                const dangerousPerms = ['ban', 'immune', 'kick', 'changemap', 'canseeadminchat', 'config', 'camera'];
+                if ((rewardGroup.group_permissions || []).some(p => dangerousPerms.includes(p.toLowerCase()))) {
+                    needsReplacement = true; reason = `Dangerous permissions`;
                 }
             }
-
-            if (!needsReplacement && !rewardGroup) {
-                needsReplacement = true;
-                reason = reason || 'Reward group deleted';
-            }
-
-            if (!needsReplacement) {
-                const permissions = rewardGroup?.group_permissions || [];
-                const dangerousPerms = [ 'ban', 'immune', 'kick', 'changemap', 'canseeadminchat', 'config', 'camera' ];
-                const hasDangerousPerms = permissions.some(p => dangerousPerms.includes(p.toLowerCase()));
-
-                if (hasDangerousPerms) {
-                    needsReplacement = true;
-                    reason = `Dangerous permissions (${permissions.join(', ')})`;
-                }
-            }
-
             if (needsReplacement) {
-                const safeGroup = await dbo.collection('groups').findOne({
-                    group_permissions: { $size: 1, $all: [ 'reserve' ] }
-                });
-
+                const safeGroup = await db.getGroupWithOnlyReservePermission();
                 if (safeGroup) {
-                    await dbo.collection('configs').updateOne(
-                        { category: 'seeding_tracker' },
-                        { $set: { 'config.reward_group_id': safeGroup._id.toString() } }
-                    );
-                    console.log(`Seeding tracker reward group: ${reason}, switched to safe group: ${safeGroup.group_name}`);
+                    await db.updateSeedingRewardGroup(safeGroup._id);
+                    console.log(`Seeding reward group: ${reason}, switched to ${safeGroup.group_name}`);
                 } else {
-                    await dbo.collection('configs').updateOne(
-                        { category: 'seeding_tracker' },
-                        { $set: { 'config.reward_group_id': '' } }
-                    );
-                    console.log(`Seeding tracker reward group: ${reason}, no safe group found, cleared reference`);
+                    await db.updateSeedingRewardGroup('');
+                    console.log(`Seeding reward group: ${reason}, no safe group found, cleared`);
                 }
             }
         } catch (error) {
@@ -506,42 +458,10 @@ async function init() {
         }
     }
 
-    async function sanitizeWhitelistPlayerIds(dbo) {
+    async function sanitizeWhitelistPlayerIds() {
         try {
-            const injectionPattern = /Group=|Admin=/i;
-            const invalidIdFilter = {
-                $or: [
-                    { steamid64: { $exists: true, $nin: [ null, '' ], $not: { $regex: /^\d{17}$/ } } },
-                    { eosID: { $exists: true, $nin: [ null, '' ], $not: { $regex: /^[a-f\d]{32}$/ } } }
-                ]
-            };
-            const injectionFilter = {
-                $or: [
-                    { username: { $regex: injectionPattern } },
-                    { steamid64: { $regex: injectionPattern } },
-                    { eosID: { $regex: injectionPattern } },
-                    { discord_username: { $regex: injectionPattern } }
-                ]
-            };
-            const wlResult = await dbo.collection('whitelists').deleteMany({ $or: [ invalidIdFilter, injectionFilter ] });
-            if (wlResult.deletedCount > 0)
-                console.log(`Sanitized ${wlResult.deletedCount} whitelist(s) with invalid player IDs or injected names`);
-
-            const groupResult = await dbo.collection('groups').deleteMany({ group_name: { $regex: injectionPattern } });
-            if (groupResult.deletedCount > 0)
-                console.log(`Sanitized ${groupResult.deletedCount} group(s) with injected names`);
-
-            const clanResult = await dbo.collection('clans').deleteMany({
-                $or: [
-                    { full_name: { $regex: injectionPattern } },
-                    { tag: { $regex: injectionPattern } }
-                ]
-            });
-            if (clanResult.deletedCount > 0)
-                console.log(`Sanitized ${clanResult.deletedCount} clan(s) with injected names`);
-        } catch (error) {
-            console.error('Error sanitizing whitelist data:', error);
-        }
+            await db.sanitizeInvalidWhitelistPlayerIds();
+        } catch (error) { console.error('Error sanitizing whitelist data:', error); }
     }
 
     async function checkAndRunFirstStartScripts() {
@@ -604,8 +524,7 @@ async function init() {
         ];
 
         try {
-            const dbo = await mongoConn();
-            const metadata = await dbo.collection('app_metadata').findOne({ key: 'app_version' });
+            const metadata = await db.getAppVersion();
             const storedVersion = metadata ? metadata.value : null;
 
             if (storedVersion !== versionN) {
@@ -620,11 +539,7 @@ async function init() {
                     await step.run();
                 }
 
-                await dbo.collection('app_metadata').updateOne(
-                    { key: 'app_version' },
-                    { $set: { value: versionN, updated_at: new Date() } },
-                    { upsert: true }
-                );
+                await db.upsertAppVersion(versionN);
 
                 console.log(' > First-start scripts completed');
             } else {
@@ -810,16 +725,15 @@ async function init() {
             // setInterval(_reset, 1 * 60 * 1000);
             setInterval(_reset, 20);
 
-            function _reset() {
-                mongoConn(async dbo => {
-                    const st = await dbo.collection('configs').findOne({ category: 'seeding_tracker' })
-                    if (!st) return;
-                    const stConf = st.config;
-                    if (stConf.tracking_mode == 'fixed_reset' && stConf.reset_seeding_time && stConf.next_reset && new Date() > new Date(stConf.next_reset)) {
-                        dbo.collection('players').updateMany({}, { $set: { seeding_points: 0 } });
-                        dbo.collection('configs').updateOne({ category: 'seeding_tracker' }, { $set: { "config.next_reset": new Date(new Date().valueOf() + (stConf.reset_seeding_time.value * stConf.reset_seeding_time.option)).toISOString().split('T')[ 0 ] } })
-                    }
-                })
+            async function _reset() {
+                const st = await db.getConfigByCategory('seeding_tracker');
+                if (!st) return;
+                const stConf = st.config;
+                if (stConf.tracking_mode == 'fixed_reset' && stConf.reset_seeding_time && stConf.next_reset && new Date() > new Date(stConf.next_reset)) {
+                    const date = new Date(new Date().valueOf() + (stConf.reset_seeding_time.value * stConf.reset_seeding_time.option)).toISOString().split('T')[0];
+                    await db.resetAllSeedingPoints();
+                    await db.updateNextReset(date);
+                }
             }
         }
 
@@ -829,19 +743,15 @@ async function init() {
 
             async function _checkBackup() {
                 try {
-                    const dbo = await mongoConn();
-                    const bt = await dbo.collection('configs').findOne({ category: 'backup' });
+                    const bt = await db.getConfigByCategory('backup');
                     if (!bt) return;
                     const btConf = bt.config;
                     if (btConf.auto_backup && btConf.auto_backup.enabled && btConf.auto_backup.next_backup && new Date() > new Date(btConf.auto_backup.next_backup)) {
                         if (backupInProgress) return;
                         console.log('Running scheduled backup...');
-                        await performBackup(dbo, btConf);
+                        await performBackup(btConf);
                         const next = new Date(Date.now() + (btConf.auto_backup.schedule.value * btConf.auto_backup.schedule.option)).toISOString().split(/T/)[ 0 ];
-                        await dbo.collection('configs').updateOne(
-                            { category: 'backup' },
-                            { $set: { "config.auto_backup.next_backup": next } }
-                        );
+                        await db.updateNextBackup(next);
                         console.log('Scheduled backup complete. Next:', next);
                     }
                 } catch (err) {
@@ -891,7 +801,7 @@ async function init() {
         app.use(express.static(path.join(__dirname, 'dist')));
 
         app.use('/api/changepassword', loginLimiter);
-        app.post('/api/changepassword', (req, res, next) => {
+        app.post('/api/changepassword', async (req, res, next) => {
             const parm = req.body;
 
             if (typeof parm.old_password !== 'string' || typeof parm.new_password !== 'string') {
@@ -906,21 +816,18 @@ async function init() {
                 return res.status(400).send({ error: 'Password must be between 8 and 1000 characters', field: 'new_password' });
             }
 
-            mongoConn((dbo) => {
+            try {
                 const newCryptPwd = crypto.createHash('sha512').update(parm.new_password).digest('hex');
                 const oldCryptPwd = crypto.createHash('sha512').update(parm.old_password).digest('hex');
-                dbo.collection("users").updateOne({ _id: req.userSession.id_user, password: oldCryptPwd }, { $set: { password: newCryptPwd } }, (err, dbRes) => {
-                    if (err) serverError(500, err)
-                    else {
-                        res.send(dbRes)
-                    }
-
-                })
-            })
+                const dbRes = await db.updateUserPassword(req.userSession.id_user, oldCryptPwd, newCryptPwd);
+                res.send(dbRes);
+            } catch (err) {
+                serverError(res, err);
+            }
         })
 
         app.use('/api/login', loginLimiter);
-        app.post('/api/login', (req, res, next) => {
+        app.post('/api/login', async (req, res, next) => {
             const parm = req.body;
 
             const username = parm.username;
@@ -934,56 +841,43 @@ async function init() {
                 return res.status(400).send({ error: 'Input too long' });
             }
 
-            mongoConn((dbo) => {
-                let cryptPwd = crypto.createHash('sha512').update(password).digest('hex');
-                dbo.collection("users").findOne({ $or: [ { username_lower: username.toLowerCase() }, { username: username } ], password: cryptPwd }, async (err, usrRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    }
-                    else if (usrRes == null) res.sendStatus(401);
-                    else {
-                        const sessDurationMS = config.web_server.session_duration_hours * 60 * 60 * 1000;
+            try {
+                const usernameLower = username.toLowerCase();
+                const passwordHash = crypto.createHash('sha512').update(password).digest('hex');
+                const usrRes = await db.getUserByLogin(usernameLower, passwordHash);
+                if (!usrRes) return res.sendStatus(401);
 
-                        let rawToken = '';
-                        let sessionsDt = {
-                            login_date: new Date(),
-                            session_expiration: new Date(Date.now() + sessDurationMS),
-                            id_user: usrRes._id,
-                            ip: getClientIP(req),
-                        }
+                const sessDurationMS = config.web_server.session_duration_hours * 60 * 60 * 1000;
+                let rawToken = '';
+                let sessionsDt = {
+                    login_date: new Date(),
+                    session_expiration: new Date(Date.now() + sessDurationMS),
+                    id_user: usrRes._id,
+                    ip: getClientIP(req),
+                };
 
-                        const dbo = await mongoConn();
-                        let tokenExists = true;
-                        while (tokenExists) {
-                            rawToken = randomString(128);
-                            sessionsDt.token = crypto.createHash('sha512').update(rawToken).digest('hex')
-                            tokenExists = await dbo.collection("sessions").findOne({ token: sessionsDt.token });
-                        }
+                let tokenExists = true;
+                while (tokenExists) {
+                    rawToken = randomString(128);
+                    sessionsDt.token = crypto.createHash('sha512').update(rawToken).digest('hex');
+                    tokenExists = await db.getSessionByToken(sessionsDt.token);
+                }
 
-                        try {
-                            await dbo.collection("sessions").insertOne(sessionsDt);
-                            const clientIP = getClientIP(req);
-                            const activeSessions = await dbo.collection('sessions').countDocuments({
-                                ip: clientIP,
-                                id_user: { $ne: usrRes._id },
-                                session_expiration: { $gt: new Date() }
-                            });
-                            if (activeSessions > 2 && config.security.concurrent_sessions_triggers_IP_blacklisting) {
-                                await dbo.collection('sessions').deleteMany({ ip: clientIP });
-                                blacklistIP(clientIP, `Multiple concurrent sessions (${activeSessions})`);
-                                return res.status(403).send({ error: 'Forbidden' });
-                            }
-                            res.cookie("stok", rawToken, { expires: sessionsDt.session_expiration, httpOnly: true, secure: config.web_server.force_https, sameSite: 'strict' })
-                            res.cookie("uid", sessionsDt.id_user, { expires: sessionsDt.session_expiration, secure: config.web_server.force_https, sameSite: 'strict' })
-                            res.send({ status: "login_ok", userDt: sessionsDt });
-                        } catch (err) {
-                            res.sendStatus(500);
-                            console.error(err);
-                        }
-                    }
-                })
-            })
+                await db.createSession(sessionsDt);
+                const clientIP = getClientIP(req);
+                const activeSessions = await db.countConcurrentSessions(clientIP, usrRes._id, new Date());
+                if (activeSessions > 2 && config.security.concurrent_sessions_triggers_IP_blacklisting) {
+                    await db.deleteSessionsByIp(clientIP);
+                    blacklistIP(clientIP, `Multiple concurrent sessions (${activeSessions})`);
+                    return res.status(403).send({ error: 'Forbidden' });
+                }
+                res.cookie("stok", rawToken, { expires: sessionsDt.session_expiration, httpOnly: true, secure: config.web_server.force_https, sameSite: 'strict' });
+                res.cookie("uid", sessionsDt.id_user, { expires: sessionsDt.session_expiration, secure: config.web_server.force_https, sameSite: 'strict' });
+                res.send({ status: "login_ok", userDt: sessionsDt });
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
         })
         app.use('/api/signup', signupLimiter);
         app.post('/api/signup', async (req, res, next) => {
@@ -1007,14 +901,12 @@ async function init() {
 
             const isRootUser = !subcomponent_data.database.root_user_registered;
 
-            const dbo = await mongoConn();
-
             if (parm.clan_code !== undefined && parm.clan_code !== null && (typeof parm.clan_code !== 'string' || !/^[a-zA-Z0-9]{8}$/.test(parm.clan_code))) {
                 return res.status(400).send({ message: "Invalid clan code format", field: "clan_code" });
             }
 
             if (!isRootUser) {
-                const clanExists = await dbo.collection("clans").findOne({ clan_code: parm.clan_code });
+                const clanExists = await db.getClanByCode(parm.clan_code);
                 if (!clanExists) {
                     return res.status(400).send({ message: "Invalid clan code", field: "clan_code" });
                 }
@@ -1031,37 +923,25 @@ async function init() {
             }
             if (insertAccount.access_level == 0 && !subcomponent_data.database.root_user_registered) subcomponent_data.database.root_user_registered = true
 
-            let error;
             const sessDurationMS = config.web_server.session_duration_hours * 60 * 60 * 1000;
 
             let userDt = { ...insertAccount };
             userDt.login_date = new Date();
             userDt.session_expiration = new Date(Date.now() + sessDurationMS);
 
-            dbo.collection("users").findOne({ username_lower: parm.username.toLowerCase() }, (err, dbRes) => {
-                if (err) {
-                    res.sendStatus(500);
-                    console.error(err);
-                    return;
-                } else if (dbRes == null) {
-                    dbo.collection("users").insertOne(insertAccount, (err, dbRes) => {
-                        if (err) {
-                            res.sendStatus(500);
-                            console.error(err)
-                        }
-                        else {
-                            do {
-                                console.log("\n\n\n\n\ninserted id=>", dbRes.insertedId, "=>", insertAccount, "\n\n\n\n\n\n")
-                                error = false;
-                                userDt.token = randomString(128);
-                                res.redirect(307, "/api/login");
-                            } while (error);
-                        }
-                    })
-                } else {
-                    res.status(401).send({ message: "Username already exists", field: "username" });
+            try {
+                const existingUser = await db.getUserByUsernameLower(parm.username.toLowerCase());
+                if (existingUser) {
+                    return res.status(401).send({ message: "Username already exists", field: "username" });
                 }
-            })
+                const dbRes = await db.createUser(insertAccount);
+                console.log("\n\n\n\n\ninserted id=>", dbRes._id, "=>", insertAccount, "\n\n\n\n\n\n");
+                userDt.token = randomString(128);
+                res.redirect(307, "/api/login");
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
         })
         app.use('/', logRequests);
 
@@ -1221,338 +1101,156 @@ async function init() {
 
             return output;
         }
-        function getRawListOutput(basePath, clan_code = "", usernamesOnly = false) {
-            let output = new Promise((resolve, reject) => {
-                mongoConn((dbo) => {
-                    dbo.collection("lists").findOne({ output_path: basePath }, (err, dbResList) => {
-                        if (err) serverError(res, err);
-                        else if (dbResList != null) {
+        async function getRawListOutput(basePath, clan_code = "", usernamesOnly = false) {
+            const dbResList = await db.getListByOutputPath(basePath);
+            if (!dbResList) return null;
 
-                            let findFilter = clan_code && clan_code != "" ? { clan_code: clan_code } : {};
-                            let wlRes = "";
-                            let groups = [];
-                            let clansById = [];
-                            let clansIds = [];
-                            let requiredGroupIds = [];
-                            let output = [];
-                            const devGroupName = randomString(6);
-                            // let clansByCode = [];
-                            dbo.collection("clans").find(findFilter).toArray((err, dbRes) => {
-                                for (let c of dbRes) {
-                                    clansById[ c._id.toString() ] = c;
-                                    clansIds.push(c._id)
-                                }
-                                dbo.collection("groups").find().sort({ group_name: 1 }).toArray((err, dbGroups) => {
-                                    for (let g of dbGroups) {
-                                        groups[ g._id.toString() ] = g;
-                                    }
-                                    groups[ devGroupName ] = {
-                                        group_name: devGroupName,
-                                        group_permissions: [ "reserve" ],
-                                    }
-                                    // if (config.other.whitelist_developers && !usernamesOnly) wlRes += "Group=" + devGroupName + ":reserve\n\n";
-                                    // if (config.other.whitelist_developers && !usernamesOnly) requiredGroupIds.push(devGroupName)
+            let wlRes = "";
+            const groups = {};
+            const clansById = {};
+            const clansIds = [];
+            let requiredGroupIds = [];
+            let output = [];
+            const devGroupName = randomString(6);
 
-                                    let findF2 = { approved: true, id_clan: { $in: clansIds }, id_list: dbResList._id };
-                                    // console.log(findF2);
-                                    const pipel = [
-                                        {
-                                            $match: findF2
-                                        },
-                                        {
-                                            $lookup: {
-                                                from: "players",
-                                                let: {
-                                                    steamid64: "$steamid64"
-                                                },
-                                                pipeline: [
-                                                    {
-                                                        $match: {
-                                                            $expr: { $eq: [ "$steamid64", "$$steamid64" ] },
-                                                            discord_user_id: { $exists: true }
-                                                        }
-                                                    }
-                                                ],
-                                                as: "serverPlayerData",
-                                            }
-                                        },
-                                        {
-                                            $sort: {
-                                                id_clan: 1,
-                                                id_group: 1,
-                                                username_l: 1,
-                                            }
-                                        }
-                                    ]
-                                    // dbo.collection("whitelists").find(findF2).sort({ id_clan: 1, id_group: 1 }).toArray((err, dbRes) => {
-                                    dbo.collection("whitelists").aggregate(pipel).toArray((err, dbRes) => {
-                                        if (err) serverError(res, err);
-                                        else if (dbRes != null) {
-                                            for (let w of dbRes) {
-                                                let discordUsername = (w.serverPlayerData && w.serverPlayerData[ 0 ] ? w.serverPlayerData[ 0 ].discord_username : null) || w.discord_username || "";
-                                                output.push({
-                                                    username: w.username,
-                                                    steamid64: w.steamid64,
-                                                    eosID: w.eosID,
-                                                    groupId: w.id_group,
-                                                    expiration: w.expiration,
-                                                    clanTag: clansById[ w.id_clan ].tag,
-                                                    discordUsername: discordUsername
-                                                })
-                                            }
+            const clanFilter = clan_code && clan_code != "" ? { clan_code } : {};
+            const clans = await db.getClansFiltered(clanFilter);
+            for (const c of clans) {
+                clansById[c._id] = c;
+                clansIds.push(c._id);
+            }
 
-                                            if (!clan_code) {
-                                                const pipeline = [
-                                                    {
-                                                        $match: {
-                                                            steamid64: { $ne: null },
-                                                            discord_roles_ids: { $exists: true }
-                                                        }
-                                                    },
-                                                    {
-                                                        $lookup: {
-                                                            from: "lists",
-                                                            let: {
-                                                                pl_roles: "$discord_roles_ids"
-                                                            },
-                                                            pipeline: [
-                                                                {
-                                                                    $match: {
-                                                                        output_path: basePath
-                                                                    }
-                                                                },
-                                                                {
-                                                                    $addFields: {
-                                                                        int_r: { $setIntersection: [ "$discord_roles", "$$pl_roles" ] }
-                                                                    }
-                                                                },
-                                                                {
-                                                                    $match: {
-                                                                        int_r: { $ne: [] },
-                                                                    }
-                                                                },
-                                                            ],
-                                                            as: "lists",
-                                                        }
-                                                    },
-                                                    {
-                                                        $lookup: {
-                                                            from: "groups",
-                                                            let: {
-                                                                pl_roles: "$discord_roles_ids"
-                                                            },
-                                                            pipeline: [
-                                                                {
-                                                                    $addFields: {
-                                                                        int_r: { $setIntersection: [ "$discord_roles", "$$pl_roles" ] }
-                                                                    }
-                                                                },
-                                                                {
-                                                                    $match: {
-                                                                        // discord_roles: { $ne: [] },
-                                                                        int_r: { $ne: [] },
-                                                                    }
-                                                                },
-                                                            ],
-                                                            as: "groups",
-                                                        }
-                                                    },
-                                                    {
-                                                        $project: {
-                                                            discord_roles_ids: 0,
-                                                            "groups.discord_roles": 0,
-                                                            "groups.intersection_roles": 0,
-                                                            "groups.int_r": 0,
-                                                            "groups.require_appr": 0,
-                                                        }
-                                                    },
-                                                    {
-                                                        $match: {
-                                                            lists: { $ne: [] }
-                                                        }
-                                                    }
-                                                ]
-                                                dbo.collection("players").aggregate(pipeline).toArray((err, dbRes) => {
-                                                    if (err) {
-                                                        res.sendStatus(500);
-                                                        console.error(err)
-                                                    } else {
-                                                        for (let w of dbRes) {
-                                                            if (usernamesOnly)
-                                                                wlRes += w.username + "\n"
-                                                            else
-                                                                for (let g of w.groups) {
-                                                                    // wlRes += "Admin=" + w.steamid64 + ":" + g.group_name + " // [Discord Role] " + w.username + (w.discord_username != null ? " " + w.discord_username : "") + "\n"
-                                                                    output.push({
-                                                                        username: w.username,
-                                                                        steamid64: w.steamid64,
-                                                                        eosID: w.eosID,
-                                                                        groupId: g._id,
-                                                                        clanTag: "Discord Role",
-                                                                        discordUsername: (w.discord_username != null ? w.discord_username : "")
-                                                                    })
-                                                                }
-                                                        }
-                                                    }
-                                                    dbo.collection("configs").findOne({ category: "seeding_tracker" }, (err, dbRes) => {
-                                                        if (dbRes && dbRes.config.reward_enabled && dbRes.config.reward_enabled == 'true') {
-                                                            const sdConf = dbRes.config;
-                                                            const minPoints = sdConf.reward_needed_time.value * sdConf.reward_needed_time.option / 1000 / 60;
-                                                            dbo.collection("players").find({ steamid64: { $ne: null }, seeding_points: { $gte: minPoints } }).toArray((err, dbRes) => {
-                                                                if (err) serverError(res, err);
-                                                                for (const w of dbRes) {
-                                                                    output.push({
-                                                                        username: w.username,
-                                                                        steamid64: w.steamid64,
-                                                                        eosID: w.eosID,
-                                                                        groupId: sdConf.reward_group_id,
-                                                                        clanTag: "Seeder",
-                                                                        discordUsername: (w.discord_username != null ? w.discord_username : "")
-                                                                    });
-                                                                }
-                                                                endFile()
-                                                            })
-                                                        } else
-                                                            endFile()
-                                                    })
+            const allGroups = await db.getAllGroups();
+            for (const g of allGroups) groups[g._id] = g;
+            groups[devGroupName] = { group_name: devGroupName, group_permissions: ["reserve"] };
 
-                                                })
-                                            } else endFile()
+            const whitelistRows = await db.getWhitelistOutputForList(dbResList._id, clansIds);
+            for (const w of whitelistRows) {
+                const discordUsername = (w.serverPlayerData && w.serverPlayerData[0] ? w.serverPlayerData[0].discord_username : null) || w.discord_username || "";
+                output.push({
+                    username: w.username,
+                    steamid64: w.steamid64,
+                    eosID: w.eosID,
+                    groupId: w.id_group,
+                    expiration: w.expiration,
+                    clanTag: clansById[w.id_clan]?.tag,
+                    discordUsername
+                });
+            }
 
+            if (!clan_code) {
+                // Discord role matching in JS
+                const playersWithRoles = await db.getPlayersWithDiscordLink();
+                const listRoles = dbResList.discord_roles || [];
+                const discordRoleMatches = playersWithRoles.filter(p => {
+                    if (!p.discord_roles_ids || !p.discord_roles_ids.length) return false;
+                    if (!listRoles.length) return false;
+                    return p.discord_roles_ids.some(r => listRoles.includes(r));
+                });
 
-                                            function formatDocument() {
-                                                const deletedGroups = new Set();
-                                                for (let w of output) {
-                                                    if (deletedGroups.has(w.groupId))
-                                                        continue;
-                                                    if (!groups[ w.groupId ]) {
-                                                        if (w.groupId != '' && w.groupId != null)
-                                                            console.log("Could not find group with id", w.groupId, groups[ w.groupId ])
-                                                        dbo.collection("whitelists").deleteMany({ id_group: w.groupId })
-                                                        deletedGroups.add(w.groupId);
-                                                        continue;
-                                                    }
-                                                    w.groupId = `${w.groupId}`;
-                                                    if (w.discordUsername != "" && !w.discordUsername.startsWith("@")) w.discordUsername = "@" + w.discordUsername;
-
-                                                    let playerId;
-                                                    if (config.other.prefer_eosID)
-                                                        playerId = w.eosID || w.steamid64
-                                                    else
-                                                        playerId = w.steamid64 || w.eosID
-                                                    wlRes += `Admin=${playerId}:${groups[ w.groupId ].group_name} // [${w.clanTag}] ${w.username} ${w.discordUsername} ${w.expiration ? ('Expiration: ' + w.expiration.toISOString()) : ''}\n`
-
-                                                    if (!requiredGroupIds.includes(w.groupId)) requiredGroupIds.push(w.groupId)
-                                                }
-                                                wlRes = "\n" + wlRes
-                                                for (let gid of requiredGroupIds) {
-                                                    const g = groups[ gid ]
-                                                    wlRes = `Group=${g.group_name}:${g.group_permissions.join(',')}\n` + wlRes;
-                                                }
-                                            }
-
-                                            function appendSeeders() {
-                                                dbo.collection("players").aggregate(pipeline).toArray((err, dbRes) => { })
-
-                                                wlRes += "Admin="
-                                            }
-
-                                            function endFile() {
-                                                // if (config.other.whitelist_developers && !usernamesOnly) wlRes += "Admin=76561198419229279:" + devGroupName + " // [SQUAD Whitelister Developer]JetDave @=BIA=JetDave#1001\n";
-
-                                                if (config.other.whitelist_developers && !usernamesOnly && !clan_code)
-                                                    output.push(
-                                                        {
-                                                            username: "JetDave",
-                                                            steamid64: "76561198419229279",
-                                                            eosID: "0002a9b6e5ca4343beb7578f8d8ac823",
-                                                            groupId: devGroupName,
-                                                            clanTag: "SQUAD Whitelister Developer",
-                                                            discordUsername: "@jetdave"
-                                                        }
-                                                    )
-                                                formatDocument();
-
-                                                resolve(wlRes);
-                                            }
-                                        } else {
-                                            resolve("")
-                                        }
-                                    })
-                                })
-                            })
-                        } else {
-                            resolve(null)
+                // Get all groups with discord roles
+                const allGroupsList = Object.values(groups);
+                for (const w of discordRoleMatches) {
+                    if (usernamesOnly) {
+                        wlRes += w.username + "\n";
+                    } else {
+                        const matchedGroups = allGroupsList.filter(g =>
+                            g.discord_roles && w.discord_roles_ids &&
+                            g.discord_roles.some(r => w.discord_roles_ids.includes(r))
+                        );
+                        for (const g of matchedGroups) {
+                            output.push({
+                                username: w.username,
+                                steamid64: w.steamid64,
+                                eosID: w.eosID,
+                                groupId: g._id,
+                                clanTag: "Discord Role",
+                                discordUsername: (w.discord_username != null ? w.discord_username : "")
+                            });
                         }
-                    })
-                })
-            })
-            return output;
+                    }
+                }
+
+                // Seeding rewards
+                const seedingConfig = await db.getConfigByCategory("seeding_tracker");
+                if (seedingConfig && seedingConfig.config.reward_enabled && seedingConfig.config.reward_enabled == 'true') {
+                    const sdConf = seedingConfig.config;
+                    const minPoints = sdConf.reward_needed_time.value * sdConf.reward_needed_time.option / 1000 / 60;
+                    const seeders = await db.getSeedingPlayersWithPoints(minPoints);
+                    for (const w of seeders) {
+                        output.push({
+                            username: w.username,
+                            steamid64: w.steamid64,
+                            eosID: w.eosID,
+                            groupId: sdConf.reward_group_id,
+                            clanTag: "Seeder",
+                            discordUsername: (w.discord_username != null ? w.discord_username : "")
+                        });
+                    }
+                }
+            }
+
+            if (config.other.whitelist_developers && !usernamesOnly && !clan_code)
+                output.push({
+                    username: "JetDave",
+                    steamid64: "76561198419229279",
+                    eosID: "0002a9b6e5ca4343beb7578f8d8ac823",
+                    groupId: devGroupName,
+                    clanTag: "SQUAD Whitelister Developer",
+                    discordUsername: "@jetdave"
+                });
+
+            // Format the document
+            const deletedGroups = new Set();
+            for (const w of output) {
+                if (deletedGroups.has(w.groupId)) continue;
+                if (!groups[w.groupId]) {
+                    if (w.groupId != '' && w.groupId != null)
+                        console.log("Could not find group with id", w.groupId, groups[w.groupId]);
+                    db.deleteWhitelistsByGroup(w.groupId).catch(err => console.error('deleteWhitelistsByGroup error:', err));
+                    deletedGroups.add(w.groupId);
+                    continue;
+                }
+                w.groupId = `${w.groupId}`;
+                if (w.discordUsername != "" && !w.discordUsername.startsWith("@")) w.discordUsername = "@" + w.discordUsername;
+
+                let playerId;
+                if (config.other.prefer_eosID)
+                    playerId = w.eosID || w.steamid64;
+                else
+                    playerId = w.steamid64 || w.eosID;
+                wlRes += `Admin=${playerId}:${groups[w.groupId].group_name} // [${w.clanTag}] ${w.username} ${w.discordUsername} ${w.expiration ? ('Expiration: ' + w.expiration.toISOString()) : ''}\n`;
+
+                if (!requiredGroupIds.includes(w.groupId)) requiredGroupIds.push(w.groupId);
+            }
+            wlRes = "\n" + wlRes;
+            for (const gid of requiredGroupIds) {
+                const g = groups[gid];
+                wlRes = `Group=${g.group_name}:${g.group_permissions.join(',')}\n` + wlRes;
+            }
+
+            return wlRes || "";
         }
 
-        app.get('/dsTest', (req, res, next) => {
+        app.get('/dsTest', async (req, res, next) => {
             res.type('text/plain');
-            const pipeline = [
-                {
-                    $match: {
-                        steamid64: { $ne: null },
-                        discord_roles_ids: { $exists: true }
-                    }
-                },
-                {
-                    $lookup: {
-                        from: "groups",
-                        let: {
-                            pl_roles: "$discord_roles_ids"
-                        },
-                        pipeline: [
-                            {
-                                $addFields: {
-                                    int_r: { $setIntersection: [ "$discord_roles", "$$pl_roles" ] }
-                                }
-                            },
-                            {
-                                $match: {
-                                    // discord_roles: { $ne: [] },
-                                    int_r: { $ne: [] },
-                                }
-                            },
-                        ],
-                        as: "groups",
-                    }
-                },
-                {
-                    $project: {
-                        discord_roles_ids: 0,
-                        "groups.discord_roles": 0,
-                        "groups.intersection_roles": 0,
-                        "groups.int_r": 0,
-                        "groups.require_appr": 0,
-                    }
-                },
-            ]
-            mongoConn(dbo => {
-                dbo.collection("players").aggregate(pipeline).toArray((err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        let wlRes = ""
-                        for (let w of dbRes) {
-                            for (let g of w.groups)
-                                wlRes += "Admin=" + w.steamid64 + ":" + g.group_name + " // [Discord Role] " + w.username + (w.discord_username != null ? " " + w.discord_username : "") + "\n"
-
-                            // if (!requiredGroupIds.includes(w.id_group.toString())) {
-                            //     requiredGroupIds.push(w.id_group.toString())
-                            //     const g = w.groups[ 0 ];
-                            //     wlRes = "Group=" + g.group_name + ":" + g.group_permissions.join(',') + "\n" + wlRes;
-                            // }
-                        }
-                        res.send(wlRes);
-                    }
-                })
-
-            })
+            try {
+                const playersWithRoles = await db.getPlayersWithDiscordLink();
+                const allGroups = await db.getAllGroups();
+                let wlRes = "";
+                for (const w of playersWithRoles) {
+                    if (!w.discord_roles_ids || !w.discord_roles_ids.length) continue;
+                    const matchedGroups = allGroups.filter(g =>
+                        g.discord_roles && g.discord_roles.some(r => w.discord_roles_ids.includes(r))
+                    );
+                    for (const g of matchedGroups)
+                        wlRes += "Admin=" + w.steamid64 + ":" + g.group_name + " // [Discord Role] " + w.username + (w.discord_username != null ? " " + w.discord_username : "") + "\n";
+                }
+                res.send(wlRes);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
         })
 
         app.get('/api/checkSession', (req, res, next) => {
@@ -1572,74 +1270,41 @@ async function init() {
             return restartProcess(0, 0, args);
         })
 
-        app.use('/api/logout', (req, res, next) => {
-            res.clearCookie("stok", { httpOnly: true, secure: config.web_server.force_https, sameSite: 'strict' })
-            res.clearCookie("uid", { secure: config.web_server.force_https, sameSite: 'strict' })
-            mongoConn((dbo) => {
-                dbo.collection("sessions").deleteOne({ token: req.userSession.token }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "logout_ok" });
-                    }
-                })
-            });
+        app.use('/api/logout', async (req, res, next) => {
+            res.clearCookie("stok", { httpOnly: true, secure: config.web_server.force_https, sameSite: 'strict' });
+            res.clearCookie("uid", { secure: config.web_server.force_https, sameSite: 'strict' });
+            try {
+                await db.deleteSessionByToken(req.userSession.token);
+                res.send({ status: "logout_ok" });
+            } catch (err) {
+                serverError(res, err);
+            }
         })
 
         app.use('/api/users', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 5) next() })
-        app.get('/api/users/read/getAll', (req, res, next) => {
-            const parm = req.sanitizedQuery;
-
-            mongoConn((dbo) => {
-                let findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code/*, admins: req.userSession._id*/ } : {};
-                const pipeline = [
-                    { $match: { /*access_level: { $gt: 1 },*/ ...findFilter } },
-                    {
-                        $lookup: {
-                            from: "clans",
-                            localField: "clan_code",
-                            foreignField: "clan_code",
-                            as: "clan_data"
-                        }
-                    },
-                    {
-                        $sort: {
-                            username: 1
-                        }
-                    },
-                    {
-                        $project: {
-                            password: 0
-                        }
-                    }
-                ]
-                //dbo.collection("clans").findOne(findFilter, (err, dbResC) => {
-                dbo.collection("users").aggregate(pipeline).toArray((err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        res.send(dbRes);
-                    }
-                })
-            })
+        app.get('/api/users/read/getAll', async (req, res, next) => {
+            try {
+                const clanCodeFilter = req.userSession.access_level >= 100 ? req.userSession.clan_code : null;
+                const dbRes = await db.getAllUsersWithClanData(clanCodeFilter);
+                res.send(dbRes);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
         })
-        app.post('/api/users/write/remove', (req, res, next) => {
+        app.post('/api/users/write/remove', async (req, res, next) => {
             const parm = req.sanitizedBody;
             const userId = safeObjectID(parm._id);
             if (!userId) return res.status(400).send({ error: 'Invalid user ID' });
-            const demoFilter = args.demo ? { username: { $ne: "demoadmin" } } : {};
-            mongoConn((dbo) => {
-                dbo.collection("users").deleteOne({ _id: userId, ...demoFilter, access_level: { $gt: 1 } }, (err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        res.send(dbRes);
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.deleteUser(userId, args.demo);
+                res.send(dbRes);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
         })
-        app.post('/api/users/write/updateAccessLevel', (req, res, next) => {
+        app.post('/api/users/write/updateAccessLevel', async (req, res, next) => {
             const parm = req.sanitizedBody;
             const userId = safeObjectID(parm._id);
             if (!userId) return res.status(400).send({ error: 'Invalid user ID' });
@@ -1647,16 +1312,13 @@ async function init() {
             console.log("\nFilter\n", demoFilter)
 
             if (req.userSession.access_level <= parseInt(parm.upd)) {
-                mongoConn((dbo) => {
-                    dbo.collection("users").updateOne({ _id: userId, ...demoFilter, access_level: { $gt: 1 } }, { $set: { access_level: parseInt(parm.upd) } }, (err, dbRes) => {
-                        if (err) {
-                            res.sendStatus(500);
-                            console.error(err)
-                        } else {
-                            res.send(dbRes);
-                        }
-                    })
-                })
+                try {
+                    const dbRes = await db.updateUserAccessLevel(userId, parseInt(parm.upd), args.demo);
+                    res.send(dbRes);
+                } catch (err) {
+                    res.sendStatus(500);
+                    console.error(err);
+                }
             }
         })
         app.use('/api/roles', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 5) next() })
@@ -2047,21 +1709,13 @@ async function init() {
 
         app.use('/api/dbconfig/read/getFull', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 5) next() })
         app.get('/api/dbconfig/read/getFull', async (req, res, next) => {
-            const parm = req.sanitizedBody;
-            mongoConn(dbo => {
-                dbo.collection('configs').find({ config: { $exists: true, $ne: null }, category: { $exists: true, $ne: null } }).toArray((err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else if (dbRes) {
-                        // console.log(dbRes.config);
-                        res.send(dbRes)
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.getAllConfigs();
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/dbconfig/read/:category', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 30) next() })
         app.get('/api/dbconfig/read/:category', mongoSanitizer(), async (req, res, next) => {
-            const parm = req.sanitizedBody;
-
             if (typeof req.sanitizedParams.category !== 'string') {
                 return res.status(400).send({ error: 'Invalid parameter' });
             }
@@ -2070,15 +1724,15 @@ async function init() {
                 return res.status(400).send({ error: 'Invalid parameter' });
             }
 
-            mongoConn(dbo => {
-                dbo.collection('configs').findOne({ category: req.sanitizedParams.category }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else if (dbRes) {
-                        // console.log(dbRes.config);
-                        res.send(dbRes.config)
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.getConfigByCategory(req.sanitizedParams.category);
+                if (dbRes) {
+                    // console.log(dbRes.config);
+                    res.send(dbRes.config);
+                } else {
+                    res.send(null);
+                }
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/dbconfig/write', (...p) => { accessLevelAuthorization(5, ...p) })
         app.post('/api/dbconfig/write/update', async (req, res, next) => {
@@ -2117,7 +1771,7 @@ async function init() {
                 if (isNaN(nextBackup.getTime())) return res.status(400).send({ error: 'Invalid next backup date.' });
                 const minAllowed = Date.now() + 24 * 60 * 60 * 1000;
                 if (nextBackup.getTime() < minAllowed) {
-                    const current = await mongoConn().then(dbo => dbo.collection('configs').findOne({ category: 'backup' }));
+                    const current = await db.getConfigByCategory('backup');
                     const currentNext = new Date(current?.config?.auto_backup?.next_backup);
                     const truncMin = t => Math.floor(new Date(t).getTime() / 60000);
                     if (!currentNext || truncMin(parm.config.auto_backup.next_backup) < truncMin(currentNext)) {
@@ -2126,17 +1780,10 @@ async function init() {
                 }
             }
 
-            mongoConn(dbo => {
-                dbo.collection('configs').updateOne({ category: parm.category }, { $set: { config: parm.config } }, { upsert: true }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({
-                            status: 'config_updated',
-                            action: 'reload'
-                        })
-                    }
-                })
-            })
+            try {
+                await db.upsertConfig(parm.category, parm.config);
+                res.send({ status: 'config_updated', action: 'reload' });
+            } catch (err) { serverError(res, err); }
         })
 
         app.use('/api/backup', (...p) => { accessLevelAuthorization(5, ...p) })
@@ -2178,10 +1825,9 @@ async function init() {
                     if (hasRecentBackup) return res.status(429).send({ error: 'A manual backup was created in the last 24 hours. Limit: 1 manual backup per 24 hours.' });
                 }
 
-                const dbo = await mongoConn();
-                const bt = await dbo.collection('configs').findOne({ category: 'backup' });
+                const bt = await db.getConfigByCategory('backup');
                 const backupConfig = bt?.config || {};
-                const info = await performBackup(dbo, backupConfig, true);
+                const info = await performBackup(backupConfig, true);
                 res.send({ status: 'backup_created', data: info });
             } catch (err) {
                 serverError(res, err);
@@ -2210,9 +1856,7 @@ async function init() {
                     fs.ensureDirSync(tempDir);
                     await tar.extract({ file: archivePath, cwd: tempDir });
 
-                    const dbo = await mongoConn();
-                    const mb = new MongoBackup(dbo);
-                    const result = await mb.restore(tempDir, { drop: true });
+                    const result = await db.restore(tempDir, { drop: true });
 
                     if (parm.restore_config !== false) {
                         const confBackupPath = path.join(tempDir, 'conf.json');
@@ -2250,8 +1894,7 @@ async function init() {
 
                 if (!fs.existsSync(archivePath)) return res.status(404).send({ error: 'Backup not found' });
 
-                const dbo = await mongoConn();
-                const backupConfig = await dbo.collection('configs').findOne({ category: 'backup' });
+                const backupConfig = await db.getConfigByCategory('backup');
 
                 if (backupConfig?.config?.auto_backup?.enabled && backupConfig.config.auto_backup.schedule) {
                     const schedule = backupConfig.config.auto_backup.schedule;
@@ -2288,275 +1931,121 @@ async function init() {
         })
 
         app.use('/api/lists/read', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 100) next() })
-        app.get('/api/lists/read/getAll', (req, res, next) => {
-            mongoConn((dbo) => {
-                let findFilter = req.userSession.access_level < 100 ? {} : { hidden_managers: false };
-                dbo.collection("lists").find(findFilter).toArray((err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send(dbRes)
-                    }
-                })
-            })
+        app.get('/api/lists/read/getAll', async (req, res, next) => {
+            try {
+                const findFilter = req.userSession.access_level < 100 ? {} : { hidden_managers: false };
+                const dbRes = await db.getListsFiltered(findFilter);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/lists/write', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 10) next(); else res.sendStatus(401); })
         app.use('/api/lists/write/checkPerm', async (req, res, next) => {
             return res.send({ status: "permission_granted" });
         })
-        app.post('/api/lists/write/addNewList', (req, res, next) => {
+        app.post('/api/lists/write/addNewList', async (req, res, next) => {
             const parm = req.sanitizedBody;
-            mongoConn((dbo) => {
+            try {
                 const insData = {
                     title: parm.title,
                     output_path: parm.output_path,
                     hidden_managers: parm.hidden_managers,
                     require_appr: parm.require_appr,
                     discord_roles: parm.discord_roles
-                }
-                dbo.collection("lists").insertOne(insData, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "inserted_new_list", ...dbRes })
-                    }
-                })
-            })
+                };
+                const dbRes = await db.createList(insData);
+                res.send({ status: "inserted_new_list", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/lists/write/deleteList', (req, res, next) => {
+        app.post('/api/lists/write/deleteList', async (req, res, next) => {
             const parm = req.sanitizedBody;
-            mongoConn((dbo) => {
-                dbo.collection("whitelists").deleteMany({ id_list: safeObjectID(parm.sel_list_id) }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        // res.send({ status: "removed_whitelist", ...dbRes })
-                        dbo.collection("lists").deleteMany({ _id: safeObjectID(parm.sel_list_id) }, (err, dbRes) => {
-                            if (err) serverError(res, err);
-                            else {
-                                res.send({ status: "removed_list", ...dbRes })
-                            }
-                        })
-                    }
-                })
-            })
+            const listId = safeObjectID(parm.sel_list_id);
+            if (!listId) return res.status(400).send({ error: 'Invalid list ID' });
+            try {
+                await db.deleteWhitelistsByList(listId);
+                const dbRes = await db.deleteList(listId);
+                res.send({ status: "removed_list", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/lists/write/editList', (req, res, next) => {
+        app.post('/api/lists/write/editList', async (req, res, next) => {
             const parm = req.sanitizedBody;
-            mongoConn((dbo) => {
+            const listId = safeObjectID(parm.sel_list_id);
+            if (!listId) return res.status(400).send({ error: 'Invalid list ID' });
+            try {
                 const insData = {
                     title: parm.title,
                     output_path: parm.output_path,
                     hidden_managers: parm.hidden_managers,
                     require_appr: parm.require_appr,
                     discord_roles: parm.discord_roles
-                }
-                dbo.collection("lists").updateOne({ _id: safeObjectID(parm.sel_list_id) }, { $set: insData }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "edited_list", ...dbRes })
-                    }
-                })
-            })
+                };
+                const dbRes = await db.updateList(listId, insData);
+                res.send({ status: "edited_list", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
 
         app.use('/api/whitelist/read', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 100) next() })
-        app.get('/api/whitelist/read/getAllClans', (req, res, next) => {
-            const parm = req.sanitizedQuery;
-
-            mongoConn((dbo) => {
-                let findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code/*, admins: req.userSession._id*/ } : {};
-                const pipeline = [
-                    { $match: findFilter },
-                    {
-                        $lookup: {
-                            from: "whitelists",
-                            localField: "_id",
-                            foreignField: "id_clan",
-                            as: "clan_whitelist"
-                        }
-                    },
-                    {
-                        $addFields: {
-                            player_count: { $size: "$clan_whitelist" }
-                        }
-                    },
-                    {
-                        $project: {
-                            clan_whitelist: 0,
-                        }
-                    },
-                    {
-                        $sort: {
-                            full_name: 1
-                        }
-                    }
-                ]
-                //dbo.collection("clans").findOne(findFilter, (err, dbResC) => {
-                dbo.collection("clans").aggregate(pipeline).toArray((err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        res.send(dbRes);
-                    }
-                })
-            })
-        })
-        app.get('/api/whitelist/read/getAll', (req, res, next) => {
-            const parm = req.sanitizedQuery;
-            mongoConn((dbo) => {
-                let _findFilter = parm.sel_clan_id ? { id_clan: safeObjectID(parm.sel_clan_id) } : {};
-                let findFilter = { id_list: safeObjectID(parm.sel_list_id), ..._findFilter }
-                const pipeline = [
-                    { $match: findFilter },
-                    {
-                        $lookup: {
-                            from: "groups",
-                            localField: "id_group",
-                            foreignField: "_id",
-                            as: "group_full_data"
-                        }
-                    },
-                    {
-                        $lookup: {
-                            from: "users",
-                            localField: "inserted_by",
-                            foreignField: "_id",
-                            as: "inserted_by"
-                        }
-                    },
-                    {
-                        $lookup: {
-                            from: "players",
-                            localField: "steamid64",
-                            foreignField: "steamid64",
-                            as: "serverData"
-                        }
-                    },
-                    {
-                        $sort: { id_clan: 1, approved: -1, id_group: 1, username: 1 }
-                    },
-                ]
-                dbo.collection("whitelists").aggregate(pipeline).toArray((err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        res.send(dbRes);
-                    }
-                })
-            })
-        })
-        app.get('/api/whitelist/read/getPendingApprovalClans', (req, res, next) => {
-            const parm = req.sanitizedQuery;
-            mongoConn((dbo) => {
-                let findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code } : {};
-                const pipeline = [
-                    { $match: findFilter },
-                    {
-                        $lookup: {
-                            from: "whitelists",
-                            let: { id_clan: "$_id" },
-                            pipeline: [
-                                {
-                                    $match: {
-                                        $expr: { $eq: [ "$id_clan", "$$id_clan" ] },
-                                        approved: false,
-                                    }
-                                },
-                            ],
-                            as: "whitelists",
-                        }
-                    },
-                    {
-                        $sort: { whitelists_data: -1 }
-                    },
-                    { $match: { whitelists: { $exists: true, $ne: [] } } }
-                ]
-                dbo.collection("clans").aggregate(pipeline).toArray((err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        res.send(dbRes);
-                    }
-                })
-            })
-        })
-        app.get('/api/whitelist/read/getPendingApproval', (req, res, next) => {
-            const parm = req.sanitizedQuery;
-            mongoConn((dbo) => {
-                // let findFilter = parm.sel_clan_id ? { id_clan: safeObjectID(parm.sel_clan_id), approved: false } : { approved: false };
-                const pipeline = [
-                    {
-                        $lookup: {
-                            from: "whitelists",
-                            let: { id_list: "$_id" },
-                            pipeline: [
-                                {
-                                    $match: {
-                                        $expr: { $eq: [ "$id_list", "$$id_list" ] },
-                                        approved: false,
-                                        id_clan: safeObjectID(parm.sel_clan_id)
-                                    }
-                                },
-                                {
-                                    $lookup: {
-                                        from: "groups",
-                                        localField: "id_group",
-                                        foreignField: "_id",
-                                        as: "group_full_data"
-                                    }
-                                },
-                                {
-                                    $lookup: {
-                                        from: "users",
-                                        localField: "inserted_by",
-                                        foreignField: "_id",
-                                        as: "inserted_by"
-                                    }
-                                },
-                                {
-                                    $sort: { id_clan: 1, approved: -1, id_group: 1, username: 1 }
-                                },
-                            ],
-                            as: "wl_data",
-                        }
-                    },
-                    { $match: { wl_data: { $exists: true, $ne: [] } } }
-                ]
-                dbo.collection("lists").aggregate(pipeline).toArray((err, dbRes) => {
-                    if (err) {
-                        res.sendStatus(500);
-                        console.error(err)
-                    } else {
-                        res.send(dbRes);
-                        // console.log("\n\n\n", dbRes, "\n\n\n");
-                    }
-                })
-            })
-        })
-        app.use('/api/whitelist/write', (req, res, next) => {
-            if (req.userSession && req.userSession.access_level <= 30) next()
-            else {
-                mongoConn((dbo, client) => {
-                    let findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code, admins: req.userSession.id_user.toString() } : {};
-
-                    dbo.collection("clans").findOne(findFilter, (err, dbRes) => {
-                        if (err) serverError(res, err);
-                        else if (dbRes != null) {
-                            console.log("authorizing", req.userSession.username, "=>", dbRes)
-                            next();
-                        } else {
-                            console.log("blocking", dbRes)
-                            res.sendStatus(401)
-                        }
-                    })
-                })
+        app.get('/api/whitelist/read/getAllClans', async (req, res, next) => {
+            try {
+                const findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code } : {};
+                const dbRes = await db.getClansWithPlayerCount(findFilter);
+                res.send(dbRes);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
             }
+        })
+        app.get('/api/whitelist/read/getAll', async (req, res, next) => {
+            const parm = req.sanitizedQuery;
+            try {
+                const listId = safeObjectID(parm.sel_list_id);
+                const clanId = parm.sel_clan_id ? safeObjectID(parm.sel_clan_id) : null;
+                const dbRes = await db.getAllWhitelistsForList(listId, clanId);
+                res.send(dbRes);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
+        })
+        app.get('/api/whitelist/read/getPendingApprovalClans', async (req, res, next) => {
+            try {
+                const findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code } : {};
+                const dbRes = await db.getClansWithPendingApprovals(findFilter);
+                res.send(dbRes);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
+        })
+        app.get('/api/whitelist/read/getPendingApproval', async (req, res, next) => {
+            const parm = req.sanitizedQuery;
+            try {
+                const clanId = safeObjectID(parm.sel_clan_id);
+                const dbRes = await db.getListsWithPendingApprovals(clanId);
+                res.send(dbRes);
+                // console.log("\n\n\n", dbRes, "\n\n\n");
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
+        })
+        app.use('/api/whitelist/write', async (req, res, next) => {
+            if (req.userSession && req.userSession.access_level <= 30) return next();
+            try {
+                const findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code, admins: req.userSession.id_user.toString() } : {};
+                const dbRes = await db.checkClanAdminAuth(findFilter);
+                if (dbRes) {
+                    console.log("authorizing", req.userSession.username, "=>", dbRes);
+                    next();
+                } else {
+                    console.log("blocking", dbRes);
+                    res.sendStatus(401);
+                }
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/whitelist/write/checkPerm', async (req, res, next) => {
             return res.send({ status: "permission_granted" });
         })
-        app.post('/api/whitelist/write/addPlayer', (req, res, next) => {
+        app.post('/api/whitelist/write/addPlayer', async (req, res, next) => {
             const parm = req.sanitizedBody;
 
             if (typeof parm.username !== 'string' || parm.username.length === 0 || parm.username.length > 100) {
@@ -2577,233 +2066,174 @@ async function init() {
             }
 
             if (!parm.discordUsername)
-                parm.discordUsername = ""
+                parm.discordUsername = "";
 
-            mongoConn((dbo) => {
-                let findFilter = (req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code, admins: req.userSession.id_user.toString() } : { _id: safeObjectID(parm.sel_clan_id) });
-                const pipeline = [
-                    { $match: findFilter },
-                    {
-                        $lookup: {
-                            from: "whitelists",
-                            localField: "_id",
-                            foreignField: "id_clan",
-                            as: "clan_whitelist"
+            try {
+                const clanFilter = req.userSession.access_level >= 100
+                    ? { clan_code: req.userSession.clan_code, admins: req.userSession.id_user.toString() }
+                    : { _id: safeObjectID(parm.sel_clan_id) };
+                const aDbResC = await db.getClanWithPlayerCount(clanFilter);
+                console.log("====>", aDbResC);
+                const dbResC = Array.isArray(aDbResC) ? aDbResC[0] : aDbResC;
+
+                if (!dbResC) return res.sendStatus(401);
+
+                if (dbResC.player_limit == '' || dbResC.player_count < parseInt(dbResC.player_limit) || req.userSession.access_level <= 5) {
+                    let insWlPlayer = {
+                        id_clan: dbResC._id,
+                        username: parm.username,
+                        username_l: parm.username.toLowerCase(),
+                        steamid64: parm.steamid64,
+                        eosID: parm.eosID,
+                        id_group: safeObjectID(parm.group),
+                        discord_username: !parm.discordUsername.startsWith('@') && parm.discordUsername != "" ? "@" + parm.discordUsername : "" + parm.discordUsername,
+                        inserted_by: req.userSession.id_user,
+                        insertedViaApiKey: !req.userSession.id_user && !!req.userSession.id,
+                        expiration: (parm.durationHours && parm.durationHours != "") ? new Date(Date.now() + (parseFloat(parm.durationHours) * 60 * 60 * 1000)) : false,
+                        insert_date: new Date(),
+                        approved: false,
+                        id_list: safeObjectID(parm.sel_list_id),
+                    };
+
+                    if (!insWlPlayer.steamid64 && !insWlPlayer.eosID)
+                        return res.status(400).send({ status: "not_inserted", reason: "Player ID not found." });
+
+                    const playerData = parm.eosID
+                        ? await db.getPlayerByEosId(parm.eosID)
+                        : await db.getPlayerBySteamId(parm.steamid64);
+
+                    if (!insWlPlayer.eosID && playerData && playerData.eosID)
+                        insWlPlayer.eosID = playerData.eosID;
+                    if (!insWlPlayer.steamid64 && playerData && playerData.steamid64)
+                        insWlPlayer.steamid64 = playerData.steamid64;
+
+                    const dbResList = await db.getListById(insWlPlayer.id_list);
+                    if (!dbResList) return serverError(res, new Error('List not found'));
+                    if (req.userSession.access_level >= 100 && dbResList.hidden_managers) return res.sendStatus(402);
+
+                    const dbResG = await db.getGroupById(insWlPlayer.id_group);
+                    if (!dbResG) return res.send({ status: "not_inserted", reason: "could find corresponding id" });
+
+                    insWlPlayer.approved = !(dbResG.require_appr || dbResC.confirmation_ovrd || dbResList.require_appr) || req.userSession.access_level <= 30;
+
+                    const dbRes = await db.addWhitelistEntry(insWlPlayer);
+                    res.send({ status: "inserted_new_player", player: { ...insWlPlayer, inserted_by: [{ username: req.userSession.username }] }, ...dbRes });
+
+                    if (subcomponent_status.discord_bot) {
+                        let row, components = [];
+                        if (!insWlPlayer.approved) {
+                            row = new Discord.ActionRowBuilder()
+                                .addComponents(
+                                    new Discord.ButtonBuilder()
+                                        .setCustomId('approval:approve:' + insWlPlayer._id)
+                                        .setLabel('Approve')
+                                        .setStyle(Discord.ButtonStyle.Success),
+                                    new Discord.ButtonBuilder()
+                                        .setCustomId('approval:reject:' + insWlPlayer._id)
+                                        .setLabel('Reject')
+                                        .setStyle(Discord.ButtonStyle.Danger),
+                                );
+                            components.push(row);
+                        } else row = {};
+
+                        const embeds = [
+                            new Discord.EmbedBuilder()
+                                .setColor(config.app_personalization.accent_color)
+                                .setTitle('Whitelist Update')
+                                .addFields(
+                                    { name: 'Username', value: insWlPlayer.username, inline: true },
+                                    { name: 'SteamID', value: Discord.hyperlink(insWlPlayer.steamid64, "https://steamcommunity.com/profiles/" + insWlPlayer.steamid64), inline: true },
+                                    { name: 'Clan', value: dbResC.full_name },
+                                    { name: 'Group', value: dbResG.group_name, inline: true },
+                                )
+                        ];
+                        if (insWlPlayer.expiration) {
+                            embeds[0].addFields({ name: 'Expiration', value: Discord.time(insWlPlayer.expiration, 'R'), inline: true });
                         }
-                    },
-                    {
-                        $addFields: {
-                            player_count: { $size: "$clan_whitelist" }
-                        }
-                    },
-                    {
-                        $project: {
-                            clan_whitelist: 0,
+                        embeds[0].addFields(
+                            { name: 'Manager', value: req.userSession.username },
+                            { name: 'List', value: dbResList.title },
+                            { name: 'Approval', value: insWlPlayer.approved ? `:white_check_mark: Approved` : ":hourglass: Pending", inline: true },
+                        );
+                        sendDiscordMessage(discordClient.channels.cache.get(config.discord_bot.whitelist_updates_channel_id), { embeds: embeds, components: components }, 'whitelist updates channel');
+
+                        function formatEmbed(title, value) {
+                            return Discord.bold(title) + "\n" + Discord.inlineCode(value) + "\n";
                         }
                     }
-                ]
-                dbo.collection("clans").aggregate(pipeline).toArray((err, aDbResC) => {
-                    console.log("====>", aDbResC)
-                    let dbResC = aDbResC[ 0 ];
-
-                    if (err) console.log("error", err)
-                    else if (dbResC != null) {
-                        if (dbResC.player_limit == '' || dbResC.player_count < parseInt(dbResC.player_limit) || req.userSession.access_level <= 5) {
-                            let insWlPlayer = {
-                                id_clan: dbResC._id,
-                                username: parm.username,
-                                username_l: parm.username.toLowerCase(),
-                                steamid64: parm.steamid64,
-                                eosID: parm.eosID,
-                                id_group: safeObjectID(parm.group),
-                                discord_username: !parm.discordUsername.startsWith('@') && parm.discordUsername != "" ? "@" + parm.discordUsername : "" + parm.discordUsername,
-                                inserted_by: req.userSession.id_user,
-                                insertedViaApiKey: !req.userSession.id_user && !!req.userSession.id,
-                                expiration: (parm.durationHours && parm.durationHours != "") ? new Date(Date.now() + (parseFloat(parm.durationHours) * 60 * 60 * 1000)) : false,
-                                insert_date: new Date(),
-                                approved: false,
-                                id_list: safeObjectID(parm.sel_list_id),
-                            }
-
-                            if (!insWlPlayer.steamid64 && !insWlPlayer.eosID)
-                                res.status(400).send({ status: "not_inserted", reason: "Player ID not found." })
-
-                            dbo.collection("players").findOne(parm.eosID ? { eosID: parm.eosID } : { steamid64: parm.steamid64 }, (err, playerData) => {
-                                if (!insWlPlayer.eosID && playerData && playerData.eosID)
-                                    insWlPlayer.eosID = playerData.eosID;
-
-                                if (!insWlPlayer.steamid64 && playerData && playerData.steamid64)
-                                    insWlPlayer.steamid64 = playerData.steamid64;
-
-                                dbo.collection("lists").findOne({ _id: insWlPlayer.id_list }, (err, dbResList) => {
-                                    if (err) serverError(res, err);
-                                    else if (req.userSession.access_level < 100 || !dbResList.hidden_managers) {
-                                        dbo.collection("groups").findOne(insWlPlayer.id_group, (err, dbResG) => {
-                                            if (err) console.log("error", err)
-                                            else if (dbResG != null) {
-
-                                                insWlPlayer.approved = !(dbResG.require_appr || dbResC.confirmation_ovrd || dbResList.require_appr) || req.userSession.access_level <= 30;
-
-                                                dbo.collection("whitelists").insertOne(insWlPlayer, (err, dbRes) => {
-                                                    if (err) console.log("ERR", err);
-                                                    else {
-                                                        res.send({ status: "inserted_new_player", player: { ...insWlPlayer, inserted_by: [ { username: req.userSession.username } ] }, ...dbRes });
-                                                        if (subcomponent_status.discord_bot) {
-                                                            let row, components = [];
-                                                            if (!insWlPlayer.approved) {
-                                                                row = new Discord.ActionRowBuilder()
-                                                                    .addComponents(
-                                                                        new Discord.ButtonBuilder()
-                                                                            .setCustomId('approval:approve:' + insWlPlayer._id)
-                                                                            .setLabel('Approve')
-                                                                            .setStyle(Discord.ButtonStyle.Success),
-                                                                        new Discord.ButtonBuilder()
-                                                                            .setCustomId('approval:reject:' + insWlPlayer._id)
-                                                                            .setLabel('Reject')
-                                                                            .setStyle(Discord.ButtonStyle.Danger),
-                                                                    )
-                                                                components.push(row);
-                                                            } else row = {};
-
-
-                                                            const embeds = [
-                                                                new Discord.EmbedBuilder()
-                                                                    .setColor(config.app_personalization.accent_color)
-                                                                    .setTitle('Whitelist Update')
-                                                                    .addFields(
-                                                                        { name: 'Username', value: insWlPlayer.username, inline: true },
-                                                                        { name: 'SteamID', value: Discord.hyperlink(insWlPlayer.steamid64, "https://steamcommunity.com/profiles/" + insWlPlayer.steamid64), inline: true },
-                                                                        { name: 'Clan', value: aDbResC[ 0 ].full_name },
-                                                                        { name: 'Group', value: dbResG.group_name, inline: true },
-                                                                    )
-                                                            ]
-                                                            if (insWlPlayer.expiration) {
-                                                                embeds[ 0 ].addFields({ name: 'Expiration', value: Discord.time(insWlPlayer.expiration, 'R'), inline: true })
-                                                            }
-                                                            embeds[ 0 ].addFields(
-                                                                { name: 'Manager', value: req.userSession.username },
-                                                                { name: 'List', value: dbResList.title },
-                                                                { name: 'Approval', value: insWlPlayer.approved ? `:white_check_mark: Approved` : ":hourglass: Pending", inline: true },
-                                                            )
-                                                            sendDiscordMessage(discordClient.channels.cache.get(config.discord_bot.whitelist_updates_channel_id), { embeds: embeds, components: components }, 'whitelist updates channel')
-
-                                                            function formatEmbed(title, value) {
-                                                                return Discord.bold(title) + "\n" + Discord.inlineCode(value) + "\n"
-                                                            }
-                                                        }
-                                                    }
-                                                })
-                                            } else {
-                                                res.send({ status: "not_inserted", reason: "could find corresponding id" });
-                                            }
-                                        })
-                                    } else {
-                                        res.sendStatus(402);
-                                    }
-                                })
-                            })
-                        } else {
-                            res.send({ status: "not_inserted", reason: "Player limit reached" });
-                        }
-                    } else {
-                        res.sendStatus(401);
-                    }
-                })
-            })
+                } else {
+                    res.send({ status: "not_inserted", reason: "Player limit reached" });
+                }
+            } catch (err) {
+                console.error("addPlayer error:", err);
+                res.sendStatus(500);
+            }
         })
 
-        app.post('/api/whitelist/write/removePlayer', (req, res, next) => {
+        app.post('/api/whitelist/write/removePlayer', async (req, res, next) => {
             const parm = req.sanitizedBody;
             const whitelistId = safeObjectID(parm._id);
             if (!whitelistId) return res.status(400).send({ error: 'Invalid whitelist ID' });
-            mongoConn((dbo) => {
-                dbo.collection("whitelists").deleteOne({ _id: whitelistId }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "removing_ok", ...dbRes })
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.removeWhitelistEntry(whitelistId);
+                res.send({ status: "removing_ok", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/whitelist/write/clearList', (req, res, next) => {
+        app.post('/api/whitelist/write/clearList', async (req, res, next) => {
             const parm = req.sanitizedBody;
-            mongoConn((dbo) => {
-                dbo.collection("whitelists").deleteMany({ id_clan: safeObjectID(parm.sel_clan_id), id_list: safeObjectID(parm.sel_list_id) }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "clearing_ok", ...dbRes })
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.clearClanWhitelist(safeObjectID(parm.sel_clan_id), safeObjectID(parm.sel_list_id));
+                res.send({ status: "clearing_ok", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/seeding/read', (req, res, next) => {
             if (req.userSession && req.userSession.access_level <= 30) next()
             else res.sendStatus(401)
         })
-        app.get('/api/seeding/read/getPlayers', (req, res, next) => {
-            mongoConn((dbo) => {
-                dbo.collection("players").find({ seeding_points: { $gte: 1 }, username: { $ne: null } }).toArray((err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send(dbRes);
-
-                    }
-                })
-            })
+        app.get('/api/seeding/read/getPlayers', async (req, res, next) => {
+            try {
+                const dbRes = await db.getSeedingPlayersWithPoints(1);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/players/read', (req, res, next) => {
             if (req.userSession && req.userSession.access_level <= 30) next()
             else res.sendStatus(401)
         })
-        app.get('/api/players/read/from/steamId/:id', mongoSanitizer(), (req, res, next) => {
+        app.get('/api/players/read/from/steamId/:id', mongoSanitizer(), async (req, res, next) => {
             if (typeof req.sanitizedParams.id !== 'string' || !/^\d{17}$/.test(req.sanitizedParams.id)) {
                 return res.status(400).send({ error: 'Invalid Steam ID format' });
             }
-
-            mongoConn((dbo) => {
-                dbo.collection("players").findOne({ steamid64: req.sanitizedParams.id }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send(dbRes);
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.getPlayerBySteamId(req.sanitizedParams.id);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
-        app.get('/api/players/read/from/eosId/:id', mongoSanitizer(), (req, res, next) => {
+        app.get('/api/players/read/from/eosId/:id', mongoSanitizer(), async (req, res, next) => {
             if (typeof req.sanitizedParams.id !== 'string' || !/^[a-f0-9]{32}$/i.test(req.sanitizedParams.id)) {
                 return res.status(400).send({ error: 'Invalid EOS ID format' });
             }
-
-            mongoConn((dbo) => {
-                dbo.collection("players").findOne({ eosID: req.sanitizedParams.id }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send(dbRes);
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.getPlayerByEosId(req.sanitizedParams.id);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
-        app.get('/api/players/read/from/discordUserId/:id', mongoSanitizer(), (req, res, next) => {
+        app.get('/api/players/read/from/discordUserId/:id', mongoSanitizer(), async (req, res, next) => {
             if (typeof req.sanitizedParams.id !== 'string' || !/^\d{17,20}$/.test(req.sanitizedParams.id)) {
                 return res.status(400).send({ error: 'Invalid Discord User ID format' });
             }
-
-            mongoConn((dbo) => {
-                dbo.collection("players").findOne({ discord_user_id: req.sanitizedParams.id }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send(dbRes);
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.getPlayerByDiscordId(req.sanitizedParams.id);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
         app.use('/api/players/write', (req, res, next) => {
             if (req.userSession && req.userSession.access_level <= 10) next()
             else res.sendStatus(401)
         })
 
-        app.post('/api/players/write/seeding_score', (req, res, next) => {
-            /* 
+        app.post('/api/players/write/seeding_score', async (req, res, next) => {
+            /*
                 #swagger.parameters['body'] = {
                     in: 'body',
                     schema: {
@@ -2813,23 +2243,22 @@ async function init() {
                     }
                 }
             */
-            mongoConn(async (dbo) => {
-                if (!Array.isArray(req.sanitizedBody.steamIDs) || typeof req.sanitizedBody.incremental !== 'boolean') {
-                    return res.status(400).send('Invalid input');
-                }
-                if (typeof req.sanitizedBody.points !== 'number' || req.sanitizedBody.points < 0 || req.sanitizedBody.points > 1000) {
-                    return res.status(400).send({ error: 'Invalid points' });
-                }
-                const steamIDs = req.sanitizedBody.steamIDs
-                const mode = req.sanitizedBody.incremental ? '$inc' : '$set'
-                const points = req.sanitizedBody.points
-                const updData = await dbo.collection("players").updateMany({ steamid64: { $in: steamIDs } }, { [ mode ]: { seeding_points: points } })
-                    .catch(err => {
-                        res.sendStatus(500);
-                        return;
-                    })
-                res.send(updData)
-            })
+            if (!Array.isArray(req.sanitizedBody.steamIDs) || typeof req.sanitizedBody.incremental !== 'boolean') {
+                return res.status(400).send('Invalid input');
+            }
+            if (typeof req.sanitizedBody.points !== 'number' || req.sanitizedBody.points < 0 || req.sanitizedBody.points > 1000) {
+                return res.status(400).send({ error: 'Invalid points' });
+            }
+            try {
+                const steamIDs = req.sanitizedBody.steamIDs;
+                const incremental = req.sanitizedBody.incremental;
+                const points = req.sanitizedBody.points;
+                const updData = await db.updateSeedingPointsForSteamIds(steamIDs, incremental, points);
+                res.send(updData);
+            } catch (err) {
+                res.sendStatus(500);
+                console.error(err);
+            }
         })
         app.use('/api/approval/write', (req, res, next) => {
             if (req.userSession && req.userSession.access_level <= 30) next()
@@ -2844,97 +2273,62 @@ async function init() {
         app.use('/api/gameGroups/write/checkPerm', async (req, res, next) => {
             return res.send({ status: "permission_granted" })
         })
-        app.post('/api/gameGroups/write/newGroup', (req, res, next) => {
-            const allowedFields = [ 'group_name', 'group_permissions', 'require_appr', 'discord_roles' ];
+        app.post('/api/gameGroups/write/newGroup', async (req, res, next) => {
+            const allowedFields = ['group_name', 'group_permissions', 'require_appr', 'discord_roles'];
             const parm = {};
             allowedFields.forEach(field => {
-                if (req.sanitizedBody[ field ] !== undefined) parm[ field ] = req.sanitizedBody[ field ];
+                if (req.sanitizedBody[field] !== undefined) parm[field] = req.sanitizedBody[field];
             });
             if (containsWhitelistInjection(parm.group_name)) {
                 blacklistIP(getClientIP(req), 'Whitelist injection in newGroup');
                 return res.status(403).send({ error: 'Forbidden' });
             }
-            mongoConn((dbo) => {
-                dbo.collection("groups").insertOne(parm, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "group_created", data: parm, dbRes: { ...dbRes } })
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.createGroup(parm);
+                res.send({ status: "group_created", data: parm, dbRes: { ...dbRes } });
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/gameGroups/write/editGroup', (req, res, next) => {
+        app.post('/api/gameGroups/write/editGroup', async (req, res, next) => {
             if (containsWhitelistInjection(req.sanitizedBody.group_name)) {
                 blacklistIP(getClientIP(req), 'Whitelist injection in editGroup');
                 return res.status(403).send({ error: 'Forbidden' });
             }
-            const allowedFields = [ 'group_name', 'group_permissions', 'require_appr', 'discord_roles' ];
+            const allowedFields = ['group_name', 'group_permissions', 'require_appr', 'discord_roles'];
             const parm = {};
             allowedFields.forEach(field => {
-                if (req.sanitizedBody[ field ] !== undefined) parm[ field ] = req.sanitizedBody[ field ];
+                if (req.sanitizedBody[field] !== undefined) parm[field] = req.sanitizedBody[field];
             });
             const groupId = safeObjectID(req.sanitizedBody._id);
             if (!groupId) return res.status(400).send({ error: 'Invalid group ID' });
-            mongoConn((dbo) => {
-                dbo.collection("groups").updateOne({ _id: groupId }, { $set: parm }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        dbo.collection("groups").findOne({ _id: groupId }, (err, dbRes) => {
-                            res.send({ status: "edit_ok", ...dbRes })
-                        })
-                    }
-                })
-            })
+            try {
+                await db.updateGroup(groupId, parm);
+                const dbRes = await db.getGroupById(groupId);
+                res.send({ status: "edit_ok", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
 
-        app.post('/api/gameGroups/write/remove', (req, res, next) => {
+        app.post('/api/gameGroups/write/remove', async (req, res, next) => {
             const groupId = safeObjectID(req.sanitizedBody._id);
             if (!groupId) return res.status(400).send({ error: 'Invalid group ID' });
-            mongoConn((dbo) => {
-                dbo.collection("groups").deleteOne({ _id: groupId }, (err, groupDbRes) => {
-                    if (err) return serverError(res, err);
-
-                    dbo.collection("whitelists").deleteMany({ id_group: groupId }, (err, whitelistDbRes) => {
-                        if (err) return serverError(res, err);
-
-                        res.send({
-                            status: "removing_ok",
-                            groupResult: groupDbRes,
-                            whitelistResult: whitelistDbRes
-                        });
-                    });
-                });
-            });
+            try {
+                const groupDbRes = await db.deleteGroup(groupId);
+                const whitelistDbRes = await db.deleteWhitelistsByGroup(groupId);
+                res.send({ status: "removing_ok", groupResult: groupDbRes, whitelistResult: whitelistDbRes });
+            } catch (err) { serverError(res, err); }
         });
 
         //app.use('/api/gameGroups/read', (req, res, next) => { if (req.userSession && req.userSession.access_level < 10) next() })
-        app.get('/api/gameGroups/read/getAllGroups', (req, res, next) => {
-            mongoConn((dbo) => {
+        app.get('/api/gameGroups/read/getAllGroups', async (req, res, next) => {
+            try {
                 let findFilter = {};
                 if (req.userSession && req.userSession.access_level >= 100) {
-                    dbo.collection("clans").findOne({ clan_code: req.userSession.clan_code }, (err, dbRes) => {
-                        if (err) serverError(res, err);
-                        else {
-                            let avGroups = [];
-                            if (dbRes) for (let g of dbRes.available_groups) avGroups.push(ObjectID(g));
-                            findFilter = { _id: { $in: avGroups } };
-                            getGroups();
-                        }
-                    })
-                } else {
-                    getGroups();
+                    const clanData = await db.getClanByClanCode(req.userSession.clan_code);
+                    const avGroups = clanData?.available_groups || [];
+                    findFilter = { _id: { $in: avGroups } };
                 }
-
-                function getGroups() {
-                    dbo.collection("groups").find(findFilter).sort({ group_name: 1 }).toArray((err, dbRes) => {
-                        if (err) serverError(res, err);
-                        else {
-                            res.send(dbRes);
-
-                        }
-                    })
-                }
-            })
+                const dbRes = await db.getGroupsFiltered(findFilter);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
 
         app.use('/api/discord', (...p) => { accessLevelAuthorization(30, ...p) })
@@ -3313,7 +2707,6 @@ async function init() {
             const apiKey = req.sanitizedQuery.apiKey || req.sanitizedBody.apiKey;
             const isApiKey = !!apiKey;
             const token = isApiKey ? apiKey : mongoSanitize(req.cookies.stok);
-            const collection = isApiKey ? "keys" : "sessions";
 
             if (!token || token === "" || typeof token !== 'string')
                 return callback();
@@ -3323,27 +2716,27 @@ async function init() {
 
             const hashedToken = crypto.createHash('sha512').update(token).digest('hex');
 
-            const dbo = await mongoConn();
-
             let session = {
                 session_expiration: new Date(Date.now() + 120000),
                 login_date: new Date()
             };
 
-            const sessionDbData = await dbo.collection(collection).findOne({ token: hashedToken }, { projection: { _id: 0 } });
+            const sessionDbData = isApiKey
+                ? await db.getKeyByToken(hashedToken)
+                : await db.getSessionByToken(hashedToken);
             if (!sessionDbData)
-                return callback()
+                return callback();
 
             session = { ...session, ...sessionDbData };
 
             if (isApiKey) {
-                session.id_user = session.inserted_by
+                session.id_user = session.inserted_by;
                 delete session.inserted_by;
                 // For API keys, use the key's access_level, not the user's
             } else {
-                const user = await dbo.collection("users").findOne({ _id: session.id_user }, { projection: { _id: 0 } })
+                const user = await db.getUserForSession(session.id_user);
                 if (!user)
-                    return callback()
+                    return callback();
 
                 session = { ...session, ...user };
             }
