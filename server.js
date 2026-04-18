@@ -4575,7 +4575,7 @@ async function init() {
                     players.push(p);
                 }
 
-                if (singleServerPlayers && singleServerPlayers.length >= (stConf.seeding_start_player_count || 2) && singleServerPlayers.length <= stConf.seeding_player_threshold)
+                if (singleServerPlayers && singleServerPlayers.length >= (stConf.seeding_start_player_count ?? 2) && singleServerPlayers.length <= stConf.seeding_player_threshold)
                     activeSeedingConnections[ sqJsK ] = true;
             }
             // console.log('Online Players', players)
