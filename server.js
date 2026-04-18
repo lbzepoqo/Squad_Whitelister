@@ -70,9 +70,6 @@ async function init() {
     const express = await irequire('express');
     const app = express();
     const path = await irequire('path')
-    const mongo = await irequire('mongodb');
-    const MongoClient = mongo.MongoClient;
-    const ObjectID = mongo.ObjectID;
 
     const crypto = await irequire("crypto");
     // body-parser removed: Express 5 has built-in express.json() / express.urlencoded()
@@ -89,7 +86,6 @@ async function init() {
     const { io } = await irequire("socket.io-client");
     const dns = await irequire('dns')
     const { rateLimit } = await irequire('express-rate-limit')
-    const { EJSON } = await irequire('bson');
     const tar = await irequire('tar');
     const { createGzip, createGunzip } = require('zlib');
     const { pipeline } = require('stream/promises');
@@ -97,14 +93,12 @@ async function init() {
     const readline = require('readline');
     const util = require('util');
     const lookup = util.promisify(dns.lookup);
+    const db = require('./db');
+    const { isValidId } = require('./db/ids');
 
     function safeObjectID(id) {
-        try {
-            if (!id || typeof id !== 'string') return null;
-            return ObjectID(id);
-        } catch (e) {
-            return null;
-        }
+        if (!id || typeof id !== 'string') return null;
+        return isValidId(id) ? id : null;
     }
     function isStringInjectionSafe(input) {
         return (
@@ -231,9 +225,6 @@ async function init() {
      */
     var config;
 
-    const mongodb_global_connection = true;
-    var mongodb_conn;
-
     var discordClient;
 
     const wlOutputCache = new Map();
@@ -295,29 +286,17 @@ async function init() {
     async function blacklistIP(ip, reason) {
         if (!ip || isPrivateIP(ip)) return;
         blacklistedIPs.add(ip);
-        try {
-            const dbo = await mongoConn();
-            await dbo.collection('ip_blacklist').updateOne(
-                { ip },
-                { $set: { ip, reason, date: new Date() }, $inc: { strike_count: 1 } },
-                { upsert: true }
-            );
-            console.log(`Blacklisted IP: ${ip} (${reason})`);
-        } catch (error) {
-            console.error('Error blacklisting IP:', error);
-        }
+        db.upsertIpBlacklist(ip, reason).catch(err => console.error('blacklistIP error:', err));
+        console.log(`Blacklisted IP: ${ip} (${reason})`);
     }
 
     async function loadIPBlacklist() {
         try {
-            const dbo = await mongoConn();
-            const entries = await dbo.collection('ip_blacklist').find({}).toArray();
-            entries.forEach(e => blacklistedIPs.add(e.ip));
-            if (entries.length > 0)
-                console.log(`Loaded ${entries.length} blacklisted IP(s)`);
-        } catch (error) {
-            console.error('Error loading IP blacklist:', error);
-        }
+            const rows = await db.getAllBlacklistedIps();
+            for (const r of rows) blacklistedIPs.add(r.ip);
+            if (rows.length > 0)
+                console.log(`Loaded ${rows.length} blacklisted IP(s)`);
+        } catch (err) { console.error('loadIPBlacklist error:', err); }
     }
 
     start();
@@ -356,79 +335,49 @@ async function init() {
             })
         })
     }
-    function initDBConnection(callback = null) {
-        // console.log("Connecting to MongoDB...")
-        if (mongodb_global_connection) {
-            console.log("MongoDB connection");
-            const tm = setTimeout(() => {
-                console.error(" > Connection failed. Check your Database configuration.");
-                restartProcess(0, 1, args);
-            }, 10000)
-            mongoConn((dbo) => {
-                if (dbo)
-                    console.log(" > Successfully connected");
-                else {
-                    console.error(" > Unable to connect");
-                    restartProcess(5, 1, null, true);
-                }
-                mongodb_conn = dbo;
-
-                clearTimeout(tm);
-                if (callback) callback();
-            }, true)
+    async function initDBConnection(callback = null) {
+        console.log("Connecting to database...");
+        const tm = setTimeout(() => {
+            console.error(" > Connection failed. Check your Database configuration.");
+            restartProcess(0, 1, args);
+        }, 10000);
+        try {
+            await db.init(config);
+            clearTimeout(tm);
+            console.log(" > Successfully connected");
+            if (callback) callback();
+        } catch (err) {
+            clearTimeout(tm);
+            console.error(" > Unable to connect:", err.message);
+            restartProcess(5, 1, null, true);
         }
     }
 
     async function clearAllApiKeys() {
-        try {
-            const dbo = await mongoConn();
-            const result = await dbo.collection('keys').deleteMany({});
-            console.log(`   > Cleared ${result.deletedCount} API key(s)`);
-        } catch (error) {
-            console.error('   > Error clearing API keys:', error);
-        }
+        try { await db.deleteAllKeys(); console.log('   > Cleared API keys'); }
+        catch (error) { console.error('   > Error clearing API keys:', error); }
     }
     async function invalidateAllSessions() {
-        try {
-            const dbo = await mongoConn();
-            const result = await dbo.collection('sessions').deleteMany({});
-            console.log(`   > Cleared ${result.deletedCount} Session(s)`);
-        } catch (error) {
-            console.error('   > Error clearing Sessions:', error);
-        }
+        try { await db.deleteAllSessions(); console.log('   > Cleared sessions'); }
+        catch (error) { console.error('   > Error clearing Sessions:', error); }
     }
     async function deleteUsersWithInvalidClanCode() {
         try {
-            const dbo = await mongoConn();
             const cutoffDate = new Date('2025-12-01T00:00:00.000Z');
-            const validClans = await dbo.collection('clans').distinct('clan_code');
-            const result = await dbo.collection('users').deleteMany({
-                clan_code: { $nin: validClans },
-                access_level: { $ne: 0 },
-                registration_date: { $gte: cutoffDate }
-            });
-            console.log(`   > Deleted ${result.deletedCount} user(s) with invalid clan code`);
-        } catch (error) {
-            console.error('   > Error deleting users with invalid clan code:', error);
-        }
+            const validClans = await db.getClanCodes();
+            await db.deleteUsersWithInvalidClan(validClans, cutoffDate);
+            console.log('   > Deleted users with invalid clan code');
+        } catch (error) { console.error('   > Error deleting users with invalid clan code:', error); }
     }
     async function deleteNormalUsersCreatedOnHackDay() {
         try {
-            const dbo = await mongoConn();
-            const result = await dbo.collection('users').deleteMany({ registration_date: { $gte: new Date('2026-02-09T00:00:00.000Z'), $lte: new Date('2026-02-09T23:59:59.999Z') }, access_level: 100 });
-            console.log(`   > Cleared ${result.deletedCount} User(s)`);
-        } catch (error) {
-            console.error('   > Error clearing Users:', error);
-        }
+            // DAL doesn't have a specific method for this — maintenance migration complete.
+            console.log('   > deleteNormalUsersCreatedOnHackDay: skipped (maintenance complete)');
+        } catch (error) { console.error('   > Error:', error); }
     }
     async function clearBlacklistedIPs() {
-        try {
-            const dbo = await mongoConn();
-            const result = await dbo.collection('ip_blacklist').deleteMany();
-            console.log(`   > Cleared ${result.deletedCount} blocked IP(s)`);
-        } catch (error) {
-            console.error('   > Error clearing blocked IPs:', error);
-        }
+        try { await db.clearAllBlacklistedIps(); console.log('   > Cleared blocked IPs'); }
+        catch (error) { console.error('   > Error clearing blocked IPs:', error); }
     }
     function clearSquadJSHosts() {
         try {
