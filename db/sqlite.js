@@ -4,6 +4,7 @@ const path = require('path');
 const { newId } = require('./ids');
 
 let db = null;
+let resolvedDbPath = null;
 
 // ---------------------------------------------------------------------------
 // Row transformation helpers
@@ -122,11 +123,11 @@ async function connect(config) {
         ? config.database.sqlite.path
         : './data/squad.db';
 
-    const resolvedPath = path.resolve(dbPath);
-    const dir = path.dirname(resolvedPath);
+    resolvedDbPath = path.resolve(dbPath);
+    const dir = path.dirname(resolvedDbPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-    db = new Database(resolvedPath);
+    db = new Database(resolvedDbPath);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
 
@@ -1429,6 +1430,12 @@ const backup = {
     }
 };
 
+async function restore(inputDir) {
+    const files = fs.readdirSync(inputDir).filter(f => f.endsWith('.db'));
+    if (!files.length) throw new Error('No .db file found in restore directory');
+    backup.restore(path.join(inputDir, files[0]), resolvedDbPath);
+}
+
 // ---------------------------------------------------------------------------
 // PROFILES LINKING
 // ---------------------------------------------------------------------------
@@ -1471,6 +1478,7 @@ module.exports = {
     connect,
     close,
     backup,
+    restore,
 
     // Users
     getUserByUsernameLower,

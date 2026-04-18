@@ -2031,8 +2031,7 @@ async function init() {
         app.use('/api/whitelist/write', async (req, res, next) => {
             if (req.userSession && req.userSession.access_level <= 30) return next();
             try {
-                const findFilter = req.userSession.access_level >= 100 ? { clan_code: req.userSession.clan_code, admins: req.userSession.id_user.toString() } : {};
-                const dbRes = await db.checkClanAdminAuth(findFilter);
+                const dbRes = await db.checkClanAdminAuth(req.userSession.clan_code, req.userSession.id_user?.toString(), req.userSession.access_level);
                 if (dbRes) {
                     console.log("authorizing", req.userSession.username, "=>", dbRes);
                     next();
@@ -2967,7 +2966,6 @@ async function init() {
                             await interaction.deferReply();
                             {
                                 const dbResL = await db.getAllLists();
-                                // dbo.collection("clans").find({}).project({ _id: 0, admins: 0, available_groups: 0 }).sort({ full_name: 1, tag: 1 }).toArray((err, dbRes) => {
                                 const dbRes = await db.getClansFiltered({});
                                 // console.log(dbRes);
                                 let embeds = [];
@@ -4090,7 +4088,6 @@ async function init() {
             }
 
             await db.repairListFormat(mainListData);
-            // dbo.collection("configs").deleteMany({ category: "seeding_tracker", tracking_mode: { $exists: false } })
 
             callback();
         } catch (err) {

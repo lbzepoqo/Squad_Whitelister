@@ -548,7 +548,8 @@ async function getClansWithPendingApprovals(filter) {
     return normalizeDocs(docs);
 }
 
-async function checkClanAdminAuth(filter) {
+async function checkClanAdminAuth(clanCode, userId, accessLevel) {
+    const filter = accessLevel >= 100 ? { clan_code: clanCode, admins: userId } : {};
     const doc = await db.collection('clans').findOne(filter);
     return normalizeDoc(doc);
 }
@@ -1157,11 +1158,17 @@ const backup = {
     }
 };
 
+async function restore(inputDir, options) {
+    const mb = new MongoBackup(db);
+    return mb.restore(inputDir, options);
+}
+
 // ─── Export ───────────────────────────────────────────────────────────────────
 
 module.exports = {
     connect,
     backup,
+    restore,
 
     // Users
     getUserByUsernameLower,
