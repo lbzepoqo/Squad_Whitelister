@@ -686,6 +686,11 @@ async function approveWhitelistEntry(id) {
     db.prepare(`UPDATE whitelists SET approved = 1 WHERE id = ?`).run(id);
 }
 
+async function getWhitelistsBySteamId(steamid64) {
+    const rows = db.prepare(`SELECT * FROM whitelists WHERE steamid64 = ?`).all(steamid64);
+    return rows.map(outWhitelist);
+}
+
 async function removeExpiredWhitelistEntries() {
     const nowMs = Date.now();
     db.prepare(`DELETE FROM whitelists WHERE expiration IS NOT NULL AND expiration <= ?`).run(nowMs);
@@ -1433,6 +1438,31 @@ async function deleteExpiredProfileLinks() {
     db.prepare(`DELETE FROM profiles_linking WHERE expires_at <= ?`).run(nowMs);
 }
 
+async function getProfileLinkByCode(code) {
+    const row = db.prepare(`SELECT * FROM profiles_linking WHERE code = ?`).get(code);
+    if (!row) return null;
+    return { ...row, expiration: new Date(row.expires_at) };
+}
+
+async function createProfileLink(discordUserId, code, expiresAt) {
+    const expiresAtMs = expiresAt instanceof Date ? expiresAt.getTime() : expiresAt;
+    db.prepare(`DELETE FROM profiles_linking WHERE discord_user_id = ?`).run(discordUserId);
+    const id = newId();
+    const existing = db.prepare(`SELECT id FROM profiles_linking WHERE code = ?`).get(code);
+    if (existing) return null; // code collision
+    db.prepare(`INSERT INTO profiles_linking (id, discord_user_id, code, expires_at) VALUES (?, ?, ?, ?)`).run(id, discordUserId, code, expiresAtMs);
+    return { id, discordUserId, code, expiration: new Date(expiresAtMs) };
+}
+
+async function deleteProfileLinkById(id) {
+    db.prepare(`DELETE FROM profiles_linking WHERE id = ?`).run(id);
+}
+
+async function unlinkPlayerDiscord(discordUserId) {
+    const result = db.prepare(`UPDATE players SET discord_user_id = NULL, discord_username = NULL WHERE discord_user_id = ?`).run(discordUserId);
+    return result;
+}
+
 // ---------------------------------------------------------------------------
 // Module exports
 // ---------------------------------------------------------------------------
@@ -1493,6 +1523,7 @@ module.exports = {
     setListIdOnOrphanWhitelists,
     sanitizeInvalidWhitelistPlayerIds,
     approveWhitelistEntry,
+    getWhitelistsBySteamId,
     removeExpiredWhitelistEntries,
 
     // Clans
@@ -1575,4 +1606,8 @@ module.exports = {
 
     // Profiles Linking
     deleteExpiredProfileLinks,
+    getProfileLinkByCode,
+    createProfileLink,
+    deleteProfileLinkById,
+    unlinkPlayerDiscord,
 };

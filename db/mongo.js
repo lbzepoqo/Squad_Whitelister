@@ -466,6 +466,11 @@ async function approveWhitelistEntry(id) {
     );
 }
 
+async function getWhitelistsBySteamId(steamid64) {
+    const docs = await db.collection('whitelists').find({ steamid64 }).toArray();
+    return normalizeDocs(docs);
+}
+
 async function removeExpiredWhitelistEntries() {
     return db.collection('whitelists').deleteMany({ expiration: { $lte: new Date() } });
 }
@@ -940,6 +945,30 @@ async function deleteExpiredProfileLinks() {
     return db.collection('profiles_linking').deleteMany({ expires_at: { $lte: new Date() } });
 }
 
+async function getProfileLinkByCode(code) {
+    const row = await db.collection('profiles_linking').findOne({ code });
+    if (!row) return null;
+    return { ...row, expiration: row.expiration || row.expires_at };
+}
+
+async function createProfileLink(discordUserId, code, expiresAt) {
+    await db.collection('profiles_linking').deleteOne({ discordUserId });
+    const existing = await db.collection('profiles_linking').findOne({ code });
+    if (existing) return null; // code collision
+    const doc = { source: 'Discord', discordUserId, code, expiration: expiresAt instanceof Date ? expiresAt : new Date(expiresAt) };
+    const result = await db.collection('profiles_linking').insertOne(doc);
+    return { ...doc, id: result.insertedId.toString() };
+}
+
+async function deleteProfileLinkById(id) {
+    const oid = toObjId(id);
+    if (oid) await db.collection('profiles_linking').deleteOne({ _id: oid });
+}
+
+async function unlinkPlayerDiscord(discordUserId) {
+    return db.collection('players').updateOne({ discord_user_id: discordUserId }, { $unset: { discord_user_id: 1, discord_username: 1 } });
+}
+
 // ─── Backup ───────────────────────────────────────────────────────────────────
 
 class MongoBackup {
@@ -1186,6 +1215,7 @@ module.exports = {
     setListIdOnOrphanWhitelists,
     sanitizeInvalidWhitelistPlayerIds,
     approveWhitelistEntry,
+    getWhitelistsBySteamId,
     removeExpiredWhitelistEntries,
 
     // Clans
@@ -1267,4 +1297,8 @@ module.exports = {
 
     // Profiles Linking
     deleteExpiredProfileLinks,
+    getProfileLinkByCode,
+    createProfileLink,
+    deleteProfileLinkById,
+    unlinkPlayerDiscord,
 };

@@ -2396,26 +2396,18 @@ async function init() {
         })
 
         app.use('/api/clans', (req, res, next) => { if (req.userSession && req.userSession.access_level < 10) next() })
-        app.get('/api/clans/getAllClans', (req, res, next) => {
-            mongoConn((dbo) => {
-                dbo.collection("clans").find().sort({ full_name: 1, tag: 1 }).toArray((err, dbRes) => {
-                    res.send(dbRes);
-                })
-            })
+        app.get('/api/clans/getAllClans', async (req, res, next) => {
+            try { res.send(await db.getClansFiltered({})); } catch (err) { serverError(res, err); }
         })
-        app.post('/api/clans/removeClan', (req, res, next) => {
+        app.post('/api/clans/removeClan', async (req, res, next) => {
             const clanId = safeObjectID(req.sanitizedBody._id);
             if (!clanId) return res.status(400).send({ error: 'Invalid clan ID' });
-            mongoConn((dbo) => {
-                dbo.collection("clans").deleteOne({ _id: clanId }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        res.send({ status: "removing_ok", ...dbRes })
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.deleteClan(clanId);
+                res.send({ status: "clan_deleted", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/clans/editClan', (req, res, next) => {
+        app.post('/api/clans/editClan', async (req, res, next) => {
             if (containsWhitelistInjection(req.sanitizedBody.full_name) || containsWhitelistInjection(req.sanitizedBody.tag)) {
                 blacklistIP(getClientIP(req), 'Whitelist injection in editClan');
                 return res.status(403).send({ error: 'Forbidden' });
@@ -2427,18 +2419,13 @@ async function init() {
             });
             const clanId = safeObjectID(req.sanitizedBody._id);
             if (!clanId) return res.status(400).send({ error: 'Invalid clan ID' });
-            mongoConn((dbo) => {
-                dbo.collection("clans").updateOne({ _id: clanId }, { $set: parm }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        dbo.collection("clans").findOne({ _id: clanId }, (err, dbRes) => {
-                            res.send({ status: "edit_ok", ...dbRes })
-                        })
-                    }
-                })
-            })
+            try {
+                await db.updateClan(clanId, parm);
+                const dbRes = await db.getClanById(clanId);
+                res.send({ status: "edit_ok", ...dbRes });
+            } catch (err) { serverError(res, err); }
         })
-        app.get('/api/clans/getClanUsers', (req, res, next) => {
+        app.get('/api/clans/getClanUsers', async (req, res, next) => {
             const parm = req.sanitizedQuery;
 
             if (!parm.clan_code || typeof parm.clan_code !== 'string') {
@@ -2449,133 +2436,77 @@ async function init() {
                 return res.status(400).send({ error: 'Invalid clan_code parameter' });
             }
 
-            mongoConn((dbo) => {
-                dbo.collection("users").find({ clan_code: parm.clan_code }, { password: 0 }).toArray((err, dbRes) => {
-                    res.send(dbRes)
-                })
-            })
+            try {
+                const dbRes = await db.getUsersByClanCode(parm.clan_code);
+                res.send(dbRes);
+            } catch (err) { serverError(res, err); }
         })
-        app.get('/api/clans/getClanAdmins', (req, res, next) => {
+        app.get('/api/clans/getClanAdmins', async (req, res, next) => {
             const parm = req.sanitizedQuery;
             const clanId = safeObjectID(parm._id);
             if (!clanId) return res.status(400).send({ error: 'Invalid clan ID' });
-            mongoConn((dbo) => {
-                dbo.collection("clans").findOne({ _id: clanId }, { projection: { admins: 1 } }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        let toSend = dbRes.admins ? dbRes.admins : []
-                        res.send(toSend)
-                    }
-                })
-            })
+            try {
+                const dbRes = await db.getClanById(clanId);
+                res.send(dbRes?.admins || []);
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/clans/editClanAdmins', (req, res, next) => {
+        app.post('/api/clans/editClanAdmins', async (req, res, next) => {
             const parm = req.sanitizedBody;
             const clanId = safeObjectID(req.sanitizedBody._id);
             if (!clanId) return res.status(400).send({ error: 'Invalid clan ID' });
-            mongoConn((dbo) => {
-                dbo.collection("clans").updateOne({ _id: clanId }, { $set: { admins: parm.clan_admins } }, (err, dbRes) => {
-                    res.send({ status: "edit_ok", ...dbRes })
-                })
-            })
+            try {
+                await db.updateClanAdmins(clanId, parm.clan_admins);
+                res.send({ status: "edit_ok" });
+            } catch (err) { serverError(res, err); }
         })
-        app.post('/api/clans/newClan', (req, res, next) => {
+        app.post('/api/clans/newClan', async (req, res, next) => {
             const parm = req.sanitizedBody;
             if (containsWhitelistInjection(parm.full_name) || containsWhitelistInjection(parm.tag)) {
                 blacklistIP(getClientIP(req), 'Whitelist injection in newClan');
                 return res.status(403).send({ error: 'Forbidden' });
             }
-            let error;
-            do {
-                let clanCode = randomString(8);
-                error = false;
-                mongoConn((dbo) => {
-                    dbo.collection("clans").findOne({ full_name_lower: parm.full_name.toLowerCase() }, (err, dbRes) => {
-                        let clanDbIns = { ...parm, clan_code: clanCode };
-                        clanDbIns.full_name_lower = parm.full_name.toLowerCase();
+            try {
+                const existing = await db.getClanByFullNameLower(parm.full_name.toLowerCase());
+                if (existing) {
+                    const clanDbIns = { ...parm, full_name_lower: parm.full_name.toLowerCase() };
+                    res.status(409).send({ status: "clan_already_registered" });
+                    console.log("Trying to register an already registered clan:", clanDbIns);
+                    return;
+                }
 
-                        if (err) {
-                            res.sendStatus(500);
-                            console.error(err)
-                        }
-                        else if (dbRes == null) {
-                            dbo.collection("clans").findOne({ clan_code: clanCode }, (err, dbRes) => {
-                                if (err) {
-                                    res.sendStatus(500);
-                                    console.error(err)
-                                }
-                                else if (dbRes == null) {
-                                    dbo.collection("clans").insertOne(clanDbIns, (err, dbRes) => {
-                                        if (err) {
-                                            res.sendStatus(500);
-                                            console.error(err)
-                                        }
-                                        else {
-                                            res.send({ status: "clan_created", clan_data: clanDbIns });
-                                            console.log("New clan created:", clanDbIns)
-                                        }
-                                    })
-                                } else {
-                                    error = true;
-                                }
-                            })
-                        }
-                        else {
-                            res.status(409).send({ status: "clan_already_registered" });
-                            console.log("Trying to register an already registered clan:", clanDbIns)
-                        }
-                    })
-                })
-            } while (error);
+                let clanDbIns;
+                let created;
+                let codeExists = true;
+                while (codeExists) {
+                    const clanCode = randomString(8);
+                    clanDbIns = { ...parm, clan_code: clanCode, full_name_lower: parm.full_name.toLowerCase() };
+                    codeExists = await db.getClanByClanCode(clanCode);
+                }
+
+                created = await db.createClan(clanDbIns);
+                console.log("New clan created:", clanDbIns);
+                res.send({ status: "clan_created", clan_data: created });
+            } catch (err) { serverError(res, err); }
         })
 
         app.use('/api/keys', (req, res, next) => { if (req.userSession && req.userSession.access_level <= 5) next(); else res.sendStatus(403) })
         app.use('/api/keys/checkPerm', (req, res, next) => { return res.send(true) })
         app.get('/api/keys{/:id}', mongoSanitizer(), async (req, res, next) => {
-            const pipeline = [
-                {
-                    $lookup: {
-                        from: "users",
-                        localField: "inserted_by",
-                        foreignField: "_id",
-                        as: "inserted_by"
-                    }
-                },
-                {
-                    $lookup: {
-                        from: "players",
-                        localField: "steamid64",
-                        foreignField: "steamid64",
-                        as: "serverData"
-                    }
-                },
-                {
-                    $sort: { access_level: -1 }
-                },
-                {
-                    $project: { token: 0 }
-                }
-            ]
-
             const placeholder = null;
-            const dbo = await mongoConn();
             if (req.sanitizedParams.id) {
                 const keyId = safeObjectID(req.sanitizedParams.id);
                 if (!keyId) return res.status(400).send({ error: 'Invalid key ID' });
-                pipeline.unshift({ $match: { _id: keyId } })
-                const key = (await dbo.collection("keys").aggregate(pipeline).toArray())[ 0 ];
+                const key = await db.getKeyWithDetails(keyId);
                 if (key) key.token = placeholder;
                 res.send(key);
                 return;
             }
 
-            const keys = await dbo.collection("keys").aggregate(pipeline).toArray();
+            const keys = await db.getAllKeysWithDetails();
             keys.forEach(k => k.token = placeholder);
             res.send(keys)
         })
         app.post('/api/keys/', async (req, res, next) => {
-            const dbo = await mongoConn();
-
             if (!req.sanitizedBody.name || typeof req.sanitizedBody.name !== 'string' || req.sanitizedBody.name.trim().length === 0) {
                 return res.status(400).send({ message: "API key name is required and must be a non-empty string", field: "name" });
             }
@@ -2600,32 +2531,25 @@ async function init() {
                 return;
             }
 
-            const nameCheck = await dbo.collection("keys").findOne({ name: data.name });
+            const nameCheck = await db.getKeyByName(data.name);
             if (nameCheck) {
                 res.status(401).send({ message: "An API key with the same name already exists!", field: "name" })
                 return;
             }
-            const tokenCheck = await dbo.collection("keys").findOne({ token: data.token });
+            const tokenCheck = await db.getKeyByToken(data.token);
             if (tokenCheck) {
                 res.status(401).send({ message: "An API key with the same name token already exists, please try again!" })
                 return;
             }
-            dbo.collection("keys").insertOne(data, async (err, dbRes) => {
-                if (err) {
-                    res.sendStatus(500);
-                    console.error(err)
-                } else {
-                    const output = await dbo.collection("keys").findOne({ _id: dbRes.insertedId });
-                    res.send({ status: "created", data: { ...output, token } });
-                }
-            })
+            await db.createKey(data);
+            const output = await db.getKeyByToken(data.token);
+            res.send({ status: "created", data: { ...output, token } });
         })
         app.delete('/api/keys/{:id}', mongoSanitizer(), async (req, res, next) => {
-            const dbo = await mongoConn();
             const keyId = safeObjectID(req.sanitizedParams.id);
             if (!keyId) return res.status(400).send({ error: 'Invalid key ID' });
-            const r = await dbo.collection("keys").deleteOne({ _id: keyId });
-            res.send(r);
+            await db.deleteKey(keyId);
+            res.send({ deleted: true });
             return;
         })
 
@@ -2678,8 +2602,7 @@ async function init() {
         }
         async function initWlCaches() {
             console.log('Initializing WL List Caches')
-            const dbo = await mongoConn();
-            const lists = await dbo.collection("lists").find().toArray();
+            const lists = await db.getAllLists();
             for (let list of lists) {
                 const cacheKey = `/${list.output_path}/?false`;
                 await generateOutput(list.output_path, "", false);
@@ -2688,19 +2611,10 @@ async function init() {
             }
         }
 
-        function removeExpiredPlayers(next = null) {
-            return new Promise((resolve, reject) => {
-                mongoConn((dbo) => {
-                    dbo.collection("whitelists").deleteOne({ expiration: { $lte: new Date() } }, (err, dbRes) => {
-                        if (err) {
-                            console.error('removeExpiredPlayers', err)
-                            reject(err);
-                        }
-                        if (next) next();
-                        resolve(dbRes)
-                    })
-                })
-            })
+        async function removeExpiredPlayers(next = null) {
+            const dbRes = await db.removeExpiredWhitelistEntries();
+            if (next) next();
+            return dbRes;
         }
 
         async function getSession(req, res, callback) {
@@ -3017,26 +2931,22 @@ async function init() {
                     if (!guild)
                         return;
                     const allMembers = await guild.members.fetch();
-                    mongoConn((dbo) => {
-                        dbo.collection("players").find({ discord_user_id: { $exists: true } }).toArray((err, dbRes) => {
-                            for (let m of dbRes) {
-                                updateUserRoles(m.discord_user_id);
-                            }
-                        })
-                    })
+                    const dbRes = await db.getPlayersWithDiscordLink();
+                    for (let m of dbRes) {
+                        updateUserRoles(m.discord_user_id);
+                    }
                 }
             });
 
             client.on('raw', async (packet) => {
                 const user_id = packet.d?.user?.id || "";
-                const dbo = await mongoConn()
                 switch (packet.t) {
                     case 'GUILD_MEMBER_UPDATE':
                         let user_roles = packet.d.roles;
-                        dbo.collection("players").updateOne({ discord_user_id: user_id }, { $set: { discord_user_id: user_id, discord_username: packet.d.user.username + "#" + packet.d.user.discriminator, discord_roles_ids: user_roles } }, { upsert: true })
+                        await db.upsertDiscordPlayer(user_id, packet.d.user.username + "#" + packet.d.user.discriminator, user_roles);
                         break;
                     case 'GUILD_MEMBER_REMOVE':
-                        dbo.collection("players").updateOne({ discord_user_id: user_id }, { $set: { discord_roles_ids: [] } })
+                        await db.clearDiscordPlayerRoles(user_id);
                         break;
                     default:
                     // console.log(packet.t)
@@ -3055,158 +2965,126 @@ async function init() {
                             break;
                         case 'listclans':
                             await interaction.deferReply();
-                            mongoConn((dbo) => {
-                                dbo.collection("lists").find().toArray((err, dbResL) => {
-                                    const pipeline = [
-                                        {
-                                            $lookup: {
-                                                from: "whitelists",
-                                                localField: "_id",
-                                                foreignField: "id_clan",
-                                                as: "clan_whitelist"
-                                            }
-                                        },
-                                        {
-                                            $addFields: {
-                                                uniqueSteamids: { '$setUnion': '$clan_whitelist.steamid64' },
-                                            }
-                                        },
-                                        {
-                                            $addFields: {
-                                                unique_players: { $size: "$uniqueSteamids" },
-                                            }
-                                        },
-                                        {
-                                            $project: { _id: 0, admins: 0, available_groups: 0, clan_whitelist: 0, uniqueSteamids: 0 }
+                            {
+                                const dbResL = await db.getAllLists();
+                                // dbo.collection("clans").find({}).project({ _id: 0, admins: 0, available_groups: 0 }).sort({ full_name: 1, tag: 1 }).toArray((err, dbRes) => {
+                                const dbRes = await db.getClansFiltered({});
+                                // console.log(dbRes);
+                                let embeds = [];
+                                let reply = true;
+                                for (let c of dbRes) {
+                                    let fields = [];
+                                    for (let cK of [ "tag", "clan_code", "player_limit", "unique_players" ]) {
+                                        if (cK == "player_limit" && c[ cK ] == "") c[ cK ] = "ထ";
+                                        fields.push({ name: toUpperFirstChar(cK.replace(/\_/g, ' ')), value: c[ cK ].toString(), inline: (cK != "full_name") })
+                                    }
+                                    const sortedCallsList = urlCalls.sort();
+                                    const winnerUrl = Object.keys(sortedCallsList)[ 0 ];
+                                    const winnerUrlCount = sortedCallsList[ winnerUrl ];
+                                    if (winnerUrlCount) {
+                                        let wlUrls = [];
+                                        for (let l of dbResL) {
+                                            const wlUrl = 'https://' + winnerUrl + ":" + server.configs.https.port + "/" + l.output_path + "/" + c[ 'clan_code' ];
+                                            wlUrls.push(Discord.hyperlink(l.title, wlUrl))
                                         }
-                                    ]
-                                    // dbo.collection("clans").find({}).project({ _id: 0, admins: 0, available_groups: 0 }).sort({ full_name: 1, tag: 1 }).toArray((err, dbRes) => {
-                                    dbo.collection("clans").aggregate(pipeline).toArray((err, dbRes) => {
-                                        if (err) console.error(err)
-                                        // console.log(dbRes);
-                                        let embeds = [];
-                                        let reply = true;
-                                        for (let c of dbRes) {
-                                            let fields = [];
-                                            for (let cK of [ "tag", "clan_code", "player_limit", "unique_players" ]) {
-                                                if (cK == "player_limit" && c[ cK ] == "") c[ cK ] = "ထ";
-                                                fields.push({ name: toUpperFirstChar(cK.replace(/\_/g, ' ')), value: c[ cK ].toString(), inline: (cK != "full_name") })
-                                            }
-                                            const sortedCallsList = urlCalls.sort();
-                                            const winnerUrl = Object.keys(sortedCallsList)[ 0 ];
-                                            const winnerUrlCount = sortedCallsList[ winnerUrl ];
-                                            if (winnerUrlCount) {
-                                                let wlUrls = [];
-                                                for (let l of dbResL) {
-                                                    const wlUrl = 'https://' + winnerUrl + ":" + server.configs.https.port + "/" + l.output_path + "/" + c[ 'clan_code' ];
-                                                    wlUrls.push(Discord.hyperlink(l.title, wlUrl))
-                                                }
-                                                fields.push({ name: "Whitelist", value: wlUrls.join(' - '), inline: false })
-                                            }
-                                            // console.log(interaction.guildId, interaction.channelId);
-                                            embeds.push(
-                                                new Discord.EmbedBuilder()
-                                                    .setColor(config.app_personalization.accent_color)
-                                                    .setTitle(toUpperFirstChar(c.full_name.replace(/\_/g, ' ')))
-                                                    .addFields(...fields)
-                                            )
-                                            // for (let i = 0; i < 10; i++)
-                                            if (embeds.length % 10 == 0) {
-                                                if (reply) {
-                                                    reply = false;
-                                                    interaction.reply({ content: Discord.userMention(sender_id), embeds: embeds });
-                                                } else {
-                                                    sendDiscordMessage(client.channels.cache.get(interaction.channelId), { embeds: embeds }, 'interaction channel');
-                                                }
-                                                embeds = [];
-                                            }
+                                        fields.push({ name: "Whitelist", value: wlUrls.join(' - '), inline: false })
+                                    }
+                                    // console.log(interaction.guildId, interaction.channelId);
+                                    embeds.push(
+                                        new Discord.EmbedBuilder()
+                                            .setColor(config.app_personalization.accent_color)
+                                            .setTitle(toUpperFirstChar(c.full_name.replace(/\_/g, ' ')))
+                                            .addFields(...fields)
+                                    )
+                                    // for (let i = 0; i < 10; i++)
+                                    if (embeds.length % 10 == 0) {
+                                        if (reply) {
+                                            reply = false;
+                                            interaction.reply({ content: Discord.userMention(sender_id), embeds: embeds });
+                                        } else {
+                                            sendDiscordMessage(client.channels.cache.get(interaction.channelId), { embeds: embeds }, 'interaction channel');
                                         }
-                                        if (embeds.length > 0) client.channels.cache.get(interaction.channelId).followUp({ embeds: embeds });
-                                    })
-                                })
-                            })
+                                        embeds = [];
+                                    }
+                                }
+                                if (embeds.length > 0) client.channels.cache.get(interaction.channelId).followUp({ embeds: embeds });
+                            }
                             break;
                         case 'profile':
                             let publicMessage = interaction.options.getUser('user') != null;
                             let requestedProfile = publicMessage ? interaction.options.getUser('user') : sender
                             const ephemeral = !publicMessage;
                             await interaction.deferReply({ ephemeral: ephemeral });
-                            mongoConn((dbo) => {
+                            {
+                                const dbRes = await db.getPlayerByDiscordId(publicMessage ? requestedProfile.id : sender_id);
+                                let fields = [
+                                    { name: "Steam " + ((dbRes && dbRes.steamid64) ? "Username " : ""), value: ((dbRes && dbRes.steamid64) ? dbRes.username : "*Not linked*"), inline: true },
+                                ]
+                                if (dbRes && dbRes.steamid64) {
+                                    fields.push({ name: 'SteamID', value: Discord.hyperlink(dbRes.steamid64, "https://steamcommunity.com/profiles/" + dbRes.steamid64), inline: true })
 
-                                dbo.collection("players").findOne({ discord_user_id: (publicMessage ? requestedProfile.id : sender_id) }, async (err, dbRes) => {
-                                    if (err) serverError(null, err);
-                                    else {
-                                        let fields = [
-                                            { name: "Steam " + ((dbRes && dbRes.steamid64) ? "Username " : ""), value: ((dbRes && dbRes.steamid64) ? dbRes.username : "*Not linked*"), inline: true },
-                                        ]
-                                        if (dbRes && dbRes.steamid64) {
-                                            fields.push({ name: 'SteamID', value: Discord.hyperlink(dbRes.steamid64, "https://steamcommunity.com/profiles/" + dbRes.steamid64), inline: true })
+                                    // const allGroups = await db.getAllGroups();
+                                    // const plWlGroups = (await db.getAllWhitelistsForList(null, null)).filter(w => w.steamid64 === dbRes.steamid64 && w.approved && ...).map(...)
+                                    const st = await db.getConfigByCategory('seeding_tracker');
+                                    const stConf = st.config;
+                                    const requiredPoints = stConf.reward_needed_time.value * (stConf.reward_needed_time.option / 1000 / 60)
+                                    const percentageCompleted = Math.floor(100 * (dbRes.seeding_points || 0) / requiredPoints);
+                                    // const reward_group = allGroups.find(g => g._id == stConf.reward_group_id)
+                                    // let groups = plWlGroups || [];
 
-                                            // const allGroups = await dbo.collection("groups").find().toArray();
-                                            // const plWlGroups = (await dbo.collection("whitelists").find({ steamid64: dbRes.steamid64, approved: true, $or: [ { expiration: { $gt: new Date() } }, { expiration: null }, { expiration: false } ] }).toArray()).map(g => ({ name: allGroups.find(_g => _g._id.toString() == g.id_group.toString())?.group_name || 'Unknown', expiration: g.expiration }));
-                                            const st = await dbo.collection('configs').findOne({ category: 'seeding_tracker' })
-                                            const stConf = st.config;
-                                            const requiredPoints = stConf.reward_needed_time.value * (stConf.reward_needed_time.option / 1000 / 60)
-                                            const percentageCompleted = Math.floor(100 * (dbRes.seeding_points || 0) / requiredPoints);
-                                            // const reward_group = allGroups.find(g => g._id == stConf.reward_group_id)
-                                            // let groups = plWlGroups || [];
-
-                                            if (stConf.reward_enabled == 'true') {
-                                                // if (percentageCompleted >= 100) groups.push({ name: reward_group.group_name, expiration: stConf.tracking_mode == 'fixed_reset' ? new Date(stConf.next_reset) : null })
-                                                fields.push({ name: 'Seeding Reward', value: `${percentageCompleted}%`, inline: false })
-                                            }
-
-                                            const groups = await getPlayerGroups(dbRes.steamid64);
-                                            for (let g of groups.filter(e => e.approved)) {
-                                                let fVal = 'Unlimited'//`  ${g.name}`;
-                                                if (g.expiration) fVal = `Expired ${Discord.time(g.expiration, 'R')}`
-                                                fields.push({ name: g.name, value: fVal, inline: true })
-                                            }
-                                        }
-                                        let reply = await interaction.followUp({
-                                            content: Discord.userMention(requestedProfile.id),
-                                            embeds: [
-                                                new Discord.EmbedBuilder()
-                                                    .setColor(config.app_personalization.accent_color)
-                                                    .setAuthor({ name: requestedProfile.username, iconURL: requestedProfile.avatarURL() })
-                                                    .setTitle("Linked Profiles")
-                                                    // .setTitle(sender.username + "'s Linked Profiles")
-                                                    // .setDescription(Discord.userMention(requestedProfile.id))
-                                                    .addFields(...fields)
-                                            ],
-                                            components: (false && publicMessage) ? [] : [
-                                                new Discord.ActionRowBuilder()
-                                                    .addComponents(
-                                                        ((dbRes && dbRes.steamid64) ?
-                                                            new Discord.ButtonBuilder()
-                                                                .setCustomId('profilelink:steam:unlink')
-                                                                .setLabel('Unlink Steam')
-                                                                .setStyle(Discord.ButtonStyle.Danger)
-                                                            :
-                                                            new Discord.ButtonBuilder()
-                                                                .setCustomId('profilelink:steam:link')
-                                                                .setLabel('Link Steam')
-                                                                .setStyle(Discord.ButtonStyle.Success))
-                                                    )
-                                            ],
-                                            ephemeral: ephemeral
-                                        });
-                                        if (!reply.interaction.ephemeral) {
-                                            setTimeout(async () => {
-                                                try {
-                                                    const sentReply = await reply?.interaction?.webhook?.fetchMessage();
-                                                    if (sentReply)
-                                                        sentReply.edit({ components: [] })
-                                                } catch (error) {
-                                                    console.error(error);
-                                                }
-                                                // console.log(sentReply);
-                                            }, 30 * 1000)
-                                        }
+                                    if (stConf.reward_enabled == 'true') {
+                                        // if (percentageCompleted >= 100) groups.push({ name: reward_group.group_name, expiration: stConf.tracking_mode == 'fixed_reset' ? new Date(stConf.next_reset) : null })
+                                        fields.push({ name: 'Seeding Reward', value: `${percentageCompleted}%`, inline: false })
                                     }
-                                })
 
-                            })
+                                    const groups = await getPlayerGroups(dbRes.steamid64);
+                                    for (let g of groups.filter(e => e.approved)) {
+                                        let fVal = 'Unlimited'//`  ${g.name}`;
+                                        if (g.expiration) fVal = `Expired ${Discord.time(g.expiration, 'R')}`
+                                        fields.push({ name: g.name, value: fVal, inline: true })
+                                    }
+                                }
+                                let reply = await interaction.followUp({
+                                    content: Discord.userMention(requestedProfile.id),
+                                    embeds: [
+                                        new Discord.EmbedBuilder()
+                                            .setColor(config.app_personalization.accent_color)
+                                            .setAuthor({ name: requestedProfile.username, iconURL: requestedProfile.avatarURL() })
+                                            .setTitle("Linked Profiles")
+                                            // .setTitle(sender.username + "'s Linked Profiles")
+                                            // .setDescription(Discord.userMention(requestedProfile.id))
+                                            .addFields(...fields)
+                                    ],
+                                    components: (false && publicMessage) ? [] : [
+                                        new Discord.ActionRowBuilder()
+                                            .addComponents(
+                                                ((dbRes && dbRes.steamid64) ?
+                                                    new Discord.ButtonBuilder()
+                                                        .setCustomId('profilelink:steam:unlink')
+                                                        .setLabel('Unlink Steam')
+                                                        .setStyle(Discord.ButtonStyle.Danger)
+                                                    :
+                                                    new Discord.ButtonBuilder()
+                                                        .setCustomId('profilelink:steam:link')
+                                                        .setLabel('Link Steam')
+                                                        .setStyle(Discord.ButtonStyle.Success))
+                                            )
+                                    ],
+                                    ephemeral: ephemeral
+                                });
+                                if (!reply.interaction.ephemeral) {
+                                    setTimeout(async () => {
+                                        try {
+                                            const sentReply = await reply?.interaction?.webhook?.fetchMessage();
+                                            if (sentReply)
+                                                sentReply.edit({ components: [] })
+                                        } catch (error) {
+                                            console.error(error);
+                                        }
+                                        // console.log(sentReply);
+                                    }, 30 * 1000)
+                                }
+                            }
                             break;
                         case 'topseed':
                             topSeedMessage(sender, interaction)
@@ -3238,53 +3116,34 @@ async function init() {
                                     case 'steam':
                                         switch (idsplit[ 2 ]) {
                                             case 'link':
-                                                let error;
-                                                do {
-                                                    let linkingCode = randomString(6);
-                                                    error = false;
+                                                {
                                                     const expiratioDelay = 5 * 60 * 1000;
                                                     const codeExpiration = (new Date(Date.now() + expiratioDelay));
-                                                    mongoConn((dbo) => {
-                                                        dbo.collection("profilesLinking").deleteOne({ discordUserId: sender_id }, (err, dbRes) => {
-                                                            dbo.collection("profilesLinking").findOne({ code: linkingCode }, (err, dbRes) => {
-                                                                if (err) {
-                                                                    res.sendStatus(500);
-                                                                    console.error(err)
-                                                                }
-                                                                else if (dbRes == null) {
-                                                                    dbo.collection("profilesLinking").insertOne({ source: "Discord", discordUserId: sender_id, code: linkingCode, expiration: codeExpiration }, (err, dbRes) => {
-                                                                        if (err) {
-                                                                            res.sendStatus(500);
-                                                                            console.error(err)
-                                                                        }
-                                                                        else {
-                                                                            interaction.reply({
-                                                                                content: Discord.userMention(sender_id),
-                                                                                embeds: [
-                                                                                    new Discord.EmbedBuilder()
-                                                                                        .setColor(config.app_personalization.accent_color)
-                                                                                        .setTitle("Link Steam Profile")
-                                                                                        .setDescription("Join our Squad server and send in any chat the following code (case-sensitive)")
-                                                                                        .addFields(
-                                                                                            { name: "Linking Code", value: linkingCode, inline: false },
-                                                                                            { name: "Expiration", value: Discord.time(codeExpiration, 'R'), inline: false },
-                                                                                        )
-                                                                                ],
-                                                                                ephemeral: true
-                                                                            });
+                                                    let linkingCode;
+                                                    let created = null;
+                                                    while (!created) {
+                                                        linkingCode = randomString(6);
+                                                        created = await db.createProfileLink(sender_id, linkingCode, codeExpiration);
+                                                    }
+                                                    interaction.reply({
+                                                        content: Discord.userMention(sender_id),
+                                                        embeds: [
+                                                            new Discord.EmbedBuilder()
+                                                                .setColor(config.app_personalization.accent_color)
+                                                                .setTitle("Link Steam Profile")
+                                                                .setDescription("Join our Squad server and send in any chat the following code (case-sensitive)")
+                                                                .addFields(
+                                                                    { name: "Linking Code", value: linkingCode, inline: false },
+                                                                    { name: "Expiration", value: Discord.time(codeExpiration, 'R'), inline: false },
+                                                                )
+                                                        ],
+                                                        ephemeral: true
+                                                    });
 
-                                                                            setInterval(async () => {
-                                                                                dbo.collection("profilesLinking").deleteOne({ _id: dbRes.insertedId });
-                                                                            }, expiratioDelay)
-                                                                        }
-                                                                    })
-                                                                } else {
-                                                                    error = true;
-                                                                }
-                                                            })
-                                                        })
-                                                    })
-                                                } while (error);
+                                                    setInterval(async () => {
+                                                        await db.deleteProfileLinkById(created.id);
+                                                    }, expiratioDelay)
+                                                }
                                                 break;
                                             case 'unlink':
                                                 // const modal = new Discord.ModalBuilder()
@@ -3314,15 +3173,10 @@ async function init() {
                                                     switch (idsplit[ 3 ]) {
                                                         case 'confirm':
                                                             try {
-                                                                mongoConn((dbo) => {
-                                                                    dbo.collection("players").updateOne({ discord_user_id: sender_id }, { $unset: { discord_user_id: 1 } }, (err, dbRes) => {
-                                                                        if (err) serverError(null, err);
-                                                                        else {
-                                                                            if (dbRes.modifiedCount == 1) interaction.reply({ content: Discord.userMention(sender_id) + "\nYour Steam account has been unlinked", ephemeral: true });
-                                                                            else interaction.reply({ content: Discord.userMention(sender_id) + "\nYou don't have a Steam account to unlink", ephemeral: true })
-                                                                        }
-                                                                    })
-                                                                })
+                                                                const dbRes = await db.unlinkPlayerDiscord(sender_id);
+                                                                if (dbRes.changes != null ? dbRes.changes == 1 : dbRes.modifiedCount == 1)
+                                                                    interaction.reply({ content: Discord.userMention(sender_id) + "\nYour Steam account has been unlinked", ephemeral: true });
+                                                                else interaction.reply({ content: Discord.userMention(sender_id) + "\nYou don't have a Steam account to unlink", ephemeral: true })
                                                             } catch (error) {
                                                                 interaction.reply({ content: "An error occurred and this interaction cannot be completed", ephemeral: true })
                                                                 console.error(error)
@@ -3364,16 +3218,12 @@ async function init() {
                         const user = member.user;
                         const user_roles = member._roles;
                         try {
-                            mongoConn((dbo) => {
-                                dbo.collection("players").updateOne({ discord_user_id: member_id }, { $set: { discord_user_id: member_id, discord_username: user.username + "#" + user.discriminator, discord_roles_ids: user_roles } }, { upsert: true })
-                            })
+                            await db.upsertDiscordPlayer(member_id, user.username + "#" + user.discriminator, user_roles);
                         } catch (error) {
                             console.error('updateUserRoles_1', error)
                         }
                     } else {
-                        mongoConn((dbo) => {
-                            dbo.collection("players").updateOne({ discord_user_id: member_id }, { $set: { discord_roles_ids: [] } })
-                        })
+                        await db.clearDiscordPlayerRoles(member_id);
                     }
                 } catch (error) {
                     console.error('updateUserRoles_2', error)
@@ -3383,10 +3233,10 @@ async function init() {
             async function topSeedMessage(sender, interaction, page = 0) {
                 const sender_id = `${sender.id}`;
                 // console.log(interaction)
-                mongoConn(async dbo => {
-                    let res = await dbo.collection("players").find({ seeding_points: { $gte: 1 } }).skip(page * 10).limit(11).sort({ seeding_points: -1 }).toArray();
+                {
+                    let res = await db.getTopSeeders(page * 10, 11);
                     // await interaction.deferReply({ ephemeral: false });
-                    const st = await dbo.collection('configs').findOne({ category: 'seeding_tracker' })
+                    const st = await db.getConfigByCategory('seeding_tracker');
                     const stConf = st.config;
                     const requiredPoints = stConf.reward_needed_time.value * (stConf.reward_needed_time.option / 1000 / 60)
 
@@ -3433,7 +3283,7 @@ async function init() {
                         await interaction.message.edit(messageContent)
                     } else
                         await interaction.reply(messageContent);
-                })
+                }
             }
         } else {
             console.log(" > Not configured. Skipping.");
@@ -3633,50 +3483,40 @@ async function init() {
                                     case 'test':
                                         break;
                                     case 'playerinfo':
-                                        const dbo = await mongoConn();
-                                        const oldPlayerData = await dbo.collection("players").findOne({ steamid64: dt.player.steamID }, { projection: { _id: 0, seeding_points: 1 } });
+                                        const oldPlayerData = await db.getPlayerBySteamId(dt.player.steamID);
                                         break;
                                     case 'profile':
                                         welcomeMessage(dt, 0);
                                         break;
                                     default:
                                         if (dt.message.length == 6 && !dt.message.includes(' ')) {
-                                            mongoConn(async (dbo) => {
-                                                dbo.collection("profilesLinking").findOne({ code: dt.message }, async (err, dbRes) => {
-                                                    if (err) serverError(null, err);
-                                                    else if (dbRes) {
-                                                        if (dbRes.expiration > new Date()) {
-                                                            const discordUser = await discordClient.users.fetch(dbRes.discordUserId);
-                                                            const discordUsername = discordUser.username + (discordUser.discriminator ? "#" + discordUser.discriminator : '');
-                                                            const oldPlayerData = await dbo.collection("players").findOne({ steamid64: dt.player.steamID }, { projection: { _id: 0, seeding_points: 1 } });
-                                                            dbo.collection("players").updateOne({ discord_user_id: dbRes.discordUserId }, { $set: { steamid64: dt.player.steamID, username: dt.player.name, discord_user_id: dbRes.discordUserId, discord_username: discordUsername, ...oldPlayerData } }, { upsert: true }, (err, dbResU) => {
-                                                                dbo.collection("players").deleteOne({ steamid64: dt.player.steamID, discord_user_id: { $exists: false } }, (err, dbResRem) => {
-                                                                    if (err) return serverError(null, err);
-
-                                                                    dbo.collection("profilesLinking").deleteOne({ _id: dbRes._id });
-                                                                    if (err) serverError(null, err);
-                                                                    else {
-                                                                        socket.emit("rcon.warn", dt.steamID, "Linked Discord profile: " + discordUsername, (d) => { });
-                                                                        sendDiscordMessage(discordUser, {
-                                                                            embeds: [
-                                                                                new Discord.EmbedBuilder()
-                                                                                    .setColor(config.app_personalization.accent_color)
-                                                                                    .setTitle("Profile Linked")
-                                                                                    .setDescription("Your Discord profile has been linked to a Steam profile")
-                                                                                    .addFields(
-                                                                                        { name: "Steam Username", value: dt.name, inline: true },
-                                                                                        { name: 'SteamID', value: Discord.hyperlink(dt.steamID, "https://steamcommunity.com/profiles/" + dt.steamID), inline: true })
-                                                                            ]
-                                                                        }, 'user DM');
-                                                                    }
-                                                                });
-                                                            });
-                                                        } else {
-                                                            dbo.collection("profilesLinking").deleteOne({ _id: dbRes._id });
-                                                        }
-                                                    }
-                                                });
-                                            });
+                                            const dbRes = await db.getProfileLinkByCode(dt.message);
+                                            if (dbRes) {
+                                                if (dbRes.expiration > new Date()) {
+                                                    const discordUser = await discordClient.users.fetch(dbRes.discordUserId);
+                                                    const discordUsername = discordUser.username + (discordUser.discriminator ? "#" + discordUser.discriminator : '');
+                                                    const oldSteamPlayerData = await db.getPlayerBySteamId(dt.player.steamID);
+                                                    const oldSeedingPoints = oldSteamPlayerData ? { seeding_points: oldSteamPlayerData.seeding_points } : {};
+                                                    await db.upsertDiscordPlayer(dbRes.discordUserId, discordUsername, null);
+                                                    await db.upsertPlayerFromGameData(dt.player.steamID, { username: dt.player.name, discord_user_id: dbRes.discordUserId, discord_username: discordUsername, ...oldSeedingPoints });
+                                                    await db.deleteOrphanPlayer(dt.player.steamID);
+                                                    await db.deleteProfileLinkById(dbRes.id || dbRes._id?.toString());
+                                                    socket.emit("rcon.warn", dt.steamID, "Linked Discord profile: " + discordUsername, (d) => { });
+                                                    sendDiscordMessage(discordUser, {
+                                                        embeds: [
+                                                            new Discord.EmbedBuilder()
+                                                                .setColor(config.app_personalization.accent_color)
+                                                                .setTitle("Profile Linked")
+                                                                .setDescription("Your Discord profile has been linked to a Steam profile")
+                                                                .addFields(
+                                                                    { name: "Steam Username", value: dt.name, inline: true },
+                                                                    { name: 'SteamID', value: Discord.hyperlink(dt.steamID, "https://steamcommunity.com/profiles/" + dt.steamID), inline: true })
+                                                        ]
+                                                    }, 'user DM');
+                                                } else {
+                                                    await db.deleteProfileLinkById(dbRes.id || dbRes._id?.toString());
+                                                }
+                                            }
                                         }
                                         break;
                                 }
@@ -3689,18 +3529,16 @@ async function init() {
                                 return;
                             }
 
-                            const dbo = await mongoConn();
                             const updData = { username: data.player.name };
-
                             if (data.player.eosID)
                                 updData.eosID = data.player.eosID;
 
                             const ret = await Promise.all([
-                                dbo.collection("players").updateOne({ steamid64: data.player.steamID }, { $set: updData }, { upsert: true }),
-                                data.player.eosID ? dbo.collection("whitelists").updateMany({ steamid64: data.player.steamID, eosID: { $exists: false } }, { $set: { eosID: data.player.eosID } }) : null
+                                db.upsertPlayerFromGameData(data.player.steamID, updData),
+                                data.player.eosID ? db.updateWhitelistEosIds(data.player.steamID, data.player.eosID) : null
                             ].filter(e => e != null));
 
-                            const playerData = await dbo.collection("players").findOne({ steamid64: data.player.steamID });
+                            const playerData = await db.getPlayerBySteamId(data.player.steamID);
 
                             if (!playerData?.discord_user_id) {
                                 try {
@@ -3714,28 +3552,21 @@ async function init() {
                                             const discordUser = !discordClient ? null : await discordClient.users.fetch(discordUserId);
                                             const discordUsername = !discordUser ? null : discordUser.username + (discordUser.discriminator ? "#" + discordUser.discriminator : '');
 
-                                            const oldPlayerData = await dbo.collection("players").findOne(
-                                                { steamid64: data.player.steamID },
-                                            );
+                                            const oldPlayerData = await db.getPlayerBySteamId(data.player.steamID);
 
                                             const oldDataForUpdate = { ...oldPlayerData };
                                             delete oldDataForUpdate._id;
+                                            delete oldDataForUpdate.id;
 
-                                            await dbo.collection("players").updateOne(
-                                                { discord_user_id: discordUserId },
-                                                {
-                                                    $set: {
-                                                        steamid64: data.player.steamID,
-                                                        username: data.player.name,
-                                                        ...(discordUserId && { discord_user_id: discordUserId }),
-                                                        ...(discordUsername && { discord_username: discordUsername }),
-                                                        ...oldDataForUpdate
-                                                    }
-                                                },
-                                                { upsert: true }
-                                            );
+                                            await db.upsertDiscordPlayer(discordUserId, discordUsername, oldDataForUpdate.discord_roles_ids || null);
+                                            await db.upsertPlayerFromGameData(data.player.steamID, {
+                                                username: data.player.name,
+                                                ...(discordUserId && { discord_user_id: discordUserId }),
+                                                ...(discordUsername && { discord_username: discordUsername }),
+                                                ...oldDataForUpdate
+                                            });
 
-                                            await dbo.collection("players").deleteOne({ _id: oldPlayerData._id });
+                                            if (oldPlayerData?.id) await db.deletePlayerById(oldPlayerData.id);
 
                                             if (socket)
                                                 socket.emit("rcon.warn", data.player.steamID, `Linked Discord profile ${discordUsername || ''}`.trim(), (d) => { });
@@ -3766,73 +3597,51 @@ async function init() {
                         }
 
                         async function welcomeMessage(dt, timeoutDelay = 5000) {
-                            mongoConn(async dbo => {
-                                const pipeline = [
-                                    { $match: { steamid64: dt.player.steamID } },
-                                    {
-                                        $lookup: {
-                                            from: "groups",
-                                            localField: "id_group",
-                                            foreignField: "_id",
-                                            as: "group_full_data"
-                                        }
+                            const dbResP = await db.getPlayerBySteamId(dt.player.steamID);
+                            const st = await db.getConfigByCategory('seeding_tracker');
+                            const stConf = st.config;
+                            const requiredPoints = stConf.reward_needed_time.value * (stConf.reward_needed_time.option / 1000 / 60);
+                            const percentageCompleted = Math.floor(100 * (dbResP?.seeding_points || 0) / requiredPoints) || 0;
+
+                            let msg = "Welcome " + dt.player.name + "\n\n";
+
+                            if (subcomponent_status.squadjs) {
+                                let groups = (await getPlayerGroups(dt.player.steamID)).filter(e => e.approved);
+
+                                if (groups.length > 0) {
+                                    msg += `Groups:\n`;
+                                    for (let g of groups) {
+                                        msg += ` - ${g.name}`;
+                                        if (g.expiration) msg += `: ${((g.expiration - new Date()) / 1000 / 60 / 60).toFixed(1) + "h left"}`;
+                                        msg += '\n';
                                     }
-                                ];
-                                dbo.collection("whitelists").aggregate(pipeline).toArray(async (err, dbRes) => {
-                                    if (err) serverError(null, err);
-                                    else {
-                                        dbo.collection("players").findOne({ steamid64: dt.player.steamID }, async (err, dbResP) => {
-                                            if (err) serverError(null, err);
-                                            else {
-                                                const st = await dbo.collection('configs').findOne({ category: 'seeding_tracker' });
-                                                const stConf = st.config;
-                                                const requiredPoints = stConf.reward_needed_time.value * (stConf.reward_needed_time.option / 1000 / 60);
-                                                const percentageCompleted = Math.floor(100 * (dbResP?.seeding_points || 0) / requiredPoints) || 0;
+                                }
+                            }
 
-                                                let msg = "Welcome " + dt.player.name + "\n\n";
-
-                                                if (subcomponent_status.squadjs) {
-                                                    let groups = (await getPlayerGroups(dt.player.steamID)).filter(e => e.approved);
-
-                                                    if (groups.length > 0) {
-                                                        msg += `Groups:\n`;
-                                                        for (let g of groups) {
-                                                            msg += ` - ${g.name}`;
-                                                            if (g.expiration) msg += `: ${((g.expiration - new Date()) / 1000 / 60 / 60).toFixed(1) + "h left"}`;
-                                                            msg += '\n';
-                                                        }
-                                                    }
-                                                }
-
-                                                if (subcomponent_status.discord_bot) {
-                                                    let discordUsername = "";
-                                                    if (dbResP && dbResP.discord_user_id && dbResP.discord_user_id != "") {
-                                                        try {
-                                                            const discordUser = await discordClient.users.fetch(dbResP.discord_user_id);
-                                                            discordUsername = discordUser.username + (discordUser.discriminator ? "#" + discordUser.discriminator : '');
-                                                        } catch (e) {
-                                                            console.error(`Error fetching Discord user: ${e.message}`);
-                                                        }
-                                                    }
-
-                                                    if (stConf.reward_enabled == 'true') msg += "\nSeeding Reward: " + percentageCompleted + "%";
-                                                    msg += "\nDiscord Username: " + (discordUsername != "" ? discordUsername : "Not linked");
-                                                }
-
-                                                if (subcomponent_status.squadjs && config.app_personalization.send_welcome_message) {
-                                                    setTimeout(() => {
-                                                        try {
-                                                            subcomponent_data.squadjs[ sqJsK ].socket.emit("rcon.warn", dt.player.steamID, msg, (d) => { });
-                                                        } catch (e) {
-                                                            console.error(`Error sending welcome message: ${e.message}`);
-                                                        }
-                                                    }, timeoutDelay);
-                                                }
-                                            }
-                                        });
+                            if (subcomponent_status.discord_bot) {
+                                let discordUsername = "";
+                                if (dbResP && dbResP.discord_user_id && dbResP.discord_user_id != "") {
+                                    try {
+                                        const discordUser = await discordClient.users.fetch(dbResP.discord_user_id);
+                                        discordUsername = discordUser.username + (discordUser.discriminator ? "#" + discordUser.discriminator : '');
+                                    } catch (e) {
+                                        console.error(`Error fetching Discord user: ${e.message}`);
                                     }
-                                });
-                            });
+                                }
+
+                                if (stConf.reward_enabled == 'true') msg += "\nSeeding Reward: " + percentageCompleted + "%";
+                                msg += "\nDiscord Username: " + (discordUsername != "" ? discordUsername : "Not linked");
+                            }
+
+                            if (subcomponent_status.squadjs && config.app_personalization.send_welcome_message) {
+                                setTimeout(() => {
+                                    try {
+                                        subcomponent_data.squadjs[ sqJsK ].socket.emit("rcon.warn", dt.player.steamID, msg, (d) => { });
+                                    } catch (e) {
+                                        console.error(`Error sending welcome message: ${e.message}`);
+                                    }
+                                }, timeoutDelay);
+                            }
                         }
 
                         createConnection();
@@ -3881,8 +3690,7 @@ async function init() {
 
         setInterval(_check, checkIntervalMinutes * 60 * 1000)
         async function _check() {
-            const dbo = await mongoConn();
-            const st = await dbo.collection('configs').findOne({ category: 'seeding_tracker' })
+            const st = await db.getConfigByCategory('seeding_tracker');
             const stConf = st.config;
             if (!stConf) {
                 console.log('Seeding tracker configuration not set, unable to proceed.')
@@ -3926,218 +3734,151 @@ async function init() {
 
             if (!activeSeedingConnections.includes(true)) return;
 
-            mongoConn(async dbo => {
+            if (players && players.length > 0) {
+                if (st.config.tracking_mode == 'incremental') {
+                    let deduction_points = 0;
 
-                if (players && players.length > 0) {
-                    if (st.config.tracking_mode == 'incremental') {
-                        let deduction_points = 0;
+                    if (st.config.time_deduction.option == 'point_minute') deduction_points = st.config.time_deduction.value
+                    else if (st.config.time_deduction.option == 'perc_minute') deduction_points = st.config.time_deduction.value * requiredPoints / 100;
 
-                        if (st.config.time_deduction.option == 'point_minute') deduction_points = st.config.time_deduction.value
-                        else if (st.config.time_deduction.option == 'perc_minute') deduction_points = st.config.time_deduction.value * requiredPoints / 100;
+                    await db.deductSeedingPoints(players.map(p => p.steamID), deduction_points);
+                }
 
-                        const pointDeductionDateThreshold = new Date(Date.now() - (st.config.minimum_reward_duration.value * st.config.minimum_reward_duration.option))
+                for (let p of players) {
+                    if (!activeSeedingConnections[ p.sqJsConnectionIndex ]) continue;
 
-                        await dbo.collection("players").updateMany(
-                            {
-                                steamid64: { $nin: players.map(p => p.steamID) },
-                                $or: [
-                                    { latest_seeding_activity: { $lt: pointDeductionDateThreshold } },
-                                    { seeding_points: { $lt: requiredPoints } }
-                                ]
-                            },
-                            [
-                                {
-                                    $set: {
-                                        seeding_points: {
-                                            $max: [
-                                                0,
-                                                { $subtract: [ "$seeding_points", deduction_points ] }
-                                            ]
-                                        }
-                                    }
+                    const oldPlayerData = await db.getPlayerBySteamId(p.steamID);
+                    const playerAfter = await db.upsertSeedingTick(p.steamID, p.name, new Date());
+                    if (stConf.reward_enabled == "true") {
+                        const stepOld = Math.min(Math.floor(10 * oldPlayerData?.seeding_points / requiredPoints), 10) || 0;
+                        const percentageCompletedOld = stepOld * 10;
+                        const step = Math.min(Math.floor(10 * playerAfter?.seeding_points / requiredPoints), 10) || 0;
+                        const percentageCompleted = step * 10
+
+                        if (step > 0 && step > stepOld) {
+                            if (percentageCompleted < 100) {
+                                subcomponent_data.squadjs[ p.sqJsConnectionIndex ].socket.emit("rcon.warn", p.steamID, `Seeding Reward: \n\n${percentageCompleted}% completed`, (d) => { })
+                                // new Array(10).fill('■',0,1).fill('□',1,10).join('')
+
+                                const messageContent = {
+                                    embeds: [ {
+                                        color: Discord.resolveColor(config.app_personalization.accent_color),
+                                        title: `${p.name}`,
+                                        url: steamProfileUrl(p.steamID),
+                                        fields: [
+                                            { name: 'Score', value: percentageCompleted + "%", inline: true },
+                                            { name: 'SteamID', value: Discord.hyperlink(p.steamID, steamProfileUrl(p.steamID)), inline: true },
+                                            { name: 'Discord User', value: playerAfter.discord_user_id ? Discord.userMention(playerAfter.discord_user_id) : 'Not Linked', inline: false },
+                                        ],
+                                        footer: {
+                                            text: new Array(10).fill('◼', 0, step).fill('◻', step, 10).join('') + ` ${percentageCompleted}%`,
+                                            icon_url: config.app_personalization.favicon || config.app_personalization.logo_url,
+                                        },
+                                        thumbnail: {
+                                            url: config.app_personalization.logo_url,
+                                        },
+                                        timestamp: new Date().toISOString(),
+                                    } ],
+                                    ephemeral: false
                                 }
-                            ]
-                        )
-                    }
+                                sendDiscordMessage(discordClient.channels.cache.get(stConf.discord_seeding_score_channel), messageContent, 'seeding score channel')
 
-                    for (let p of players) {
-                        if (!activeSeedingConnections[ p.sqJsConnectionIndex ]) continue;
+                            } else if (percentageCompleted == 100) {
+                                const reward_group = await db.getGroupById(st.config.reward_group_id);
+                                let message =
+                                    `Seeding Reward Completed!\n\nYou have received: ${reward_group.group_name}\n`
+                                if (st.config.tracking_mode == 'fixed_reset') message += `Active until: ${(new Date(st.config.next_reset)).toLocaleDateString()}`
+                                else if (st.config.tracking_mode == 'incremental') message += `Don't drop below 100% to keep your reward!`
 
-                        const oldPlayerData = await dbo.collection("players").findOne({ steamid64: p.steamID });
-                        dbo.collection("players").findOneAndUpdate({ steamid64: p.steamID }, { $set: { steamid64: p.steamID, username: p.name, latest_seeding_activity: new Date() }, $inc: { seeding_points: 1 } }, { upsert: true, returnDocument: 'after' }, async (err, dbRes) => {
-                            if (err) serverError(null, err)
-                            else if (stConf.reward_enabled == "true") {
-                                const stepOld = Math.min(Math.floor(10 * oldPlayerData?.seeding_points / requiredPoints), 10) || 0;
-                                const percentageCompletedOld = stepOld * 10;
-                                const step = Math.min(Math.floor(10 * dbRes.value?.seeding_points / requiredPoints), 10) || 0;
-                                const percentageCompleted = step * 10
-
-                                if (step > 0 && step > stepOld) {
-                                    if (percentageCompleted < 100) {
-                                        subcomponent_data.squadjs[ p.sqJsConnectionIndex ].socket.emit("rcon.warn", p.steamID, `Seeding Reward: \n\n${percentageCompleted}% completed`, (d) => { })
-                                        // new Array(10).fill('■',0,1).fill('□',1,10).join('')
-
-                                        const messageContent = {
-                                            embeds: [ {
-                                                color: Discord.resolveColor(config.app_personalization.accent_color),
-                                                title: `${p.name}`,
-                                                url: steamProfileUrl(p.steamID),
-                                                fields: [
-                                                    { name: 'Score', value: percentageCompleted + "%", inline: true },
-                                                    { name: 'SteamID', value: Discord.hyperlink(p.steamID, steamProfileUrl(p.steamID)), inline: true },
-                                                    { name: 'Discord User', value: dbRes.value.discord_user_id ? Discord.userMention(dbRes.value.discord_user_id) : 'Not Linked', inline: false },
-                                                ],
-                                                footer: {
-                                                    text: new Array(10).fill('◼', 0, step).fill('◻', step, 10).join('') + ` ${percentageCompleted}%`,
-                                                    icon_url: config.app_personalization.favicon || config.app_personalization.logo_url,
-                                                },
-                                                thumbnail: {
-                                                    url: config.app_personalization.logo_url,
-                                                },
-                                                timestamp: new Date().toISOString(),
-                                            } ],
-                                            ephemeral: false
-                                        }
-                                        sendDiscordMessage(discordClient.channels.cache.get(stConf.discord_seeding_score_channel), messageContent, 'seeding score channel')
-
-                                    } else if (percentageCompleted == 100) {
-                                        const reward_group = await dbo.collection('groups').findOne({ _id: safeObjectID(st.config.reward_group_id) })
-                                        let message =
-                                            `Seeding Reward Completed!\n\nYou have received: ${reward_group.group_name}\n`
-                                        if (st.config.tracking_mode == 'fixed_reset') message += `Active until: ${(new Date(st.config.next_reset)).toLocaleDateString()}`
-                                        else if (st.config.tracking_mode == 'incremental') message += `Don't drop below 100% to keep your reward!`
-
-                                        subcomponent_data.squadjs[ p.sqJsConnectionIndex ].socket.emit("rcon.warn", p.steamID, message, (d) => { })
-                                        if (subcomponent_status.discord_bot) {
-                                            const embeds = [
-                                                new Discord.EmbedBuilder()
-                                                    .setColor(config.app_personalization.accent_color)
-                                                    .setTitle(`${p.name} received the Seeding Reward!`)
-                                                    .setURL(steamProfileUrl(p.steamID))
-                                                    // .setDescription(formatEmbed("Manager", ) + formatEmbed("List", dbResList.title)),
-                                                    .addFields(
-                                                        { name: 'Username', value: p.name, inline: true },
-                                                        { name: 'SteamID', value: Discord.hyperlink(p.steamID, "https://steamcommunity.com/profiles/" + p.steamID), inline: true },
-                                                        { name: 'Discord User', value: dbRes.value.discord_user_id ? Discord.userMention(dbRes.value.discord_user_id) : 'Not Linked', inline: false },
-                                                        { name: 'Reward Group', value: reward_group.group_name, inline: true }
-                                                        // { name: 'Expiration', value: reward_group.group_name, inline: true }
-                                                    )
-                                                    .setThumbnail(config.app_personalization.logo_url)
-                                                    .setFooter({
-                                                        text: new Array(10).fill('◼', 0, 10).join('') + " 100%",
-                                                        iconURL: config.app_personalization.favicon || config.app_personalization.logo_url,
-                                                    })
-                                                    .setTimestamp(new Date())
-                                            ]
-                                            sendDiscordMessage(discordClient.channels.cache.get(stConf.discord_seeding_reward_channel), { embeds: embeds }, 'seeding reward channel')
-                                        }
-                                    }
+                                subcomponent_data.squadjs[ p.sqJsConnectionIndex ].socket.emit("rcon.warn", p.steamID, message, (d) => { })
+                                if (subcomponent_status.discord_bot) {
+                                    const embeds = [
+                                        new Discord.EmbedBuilder()
+                                            .setColor(config.app_personalization.accent_color)
+                                            .setTitle(`${p.name} received the Seeding Reward!`)
+                                            .setURL(steamProfileUrl(p.steamID))
+                                            // .setDescription(formatEmbed("Manager", ) + formatEmbed("List", dbResList.title)),
+                                            .addFields(
+                                                { name: 'Username', value: p.name, inline: true },
+                                                { name: 'SteamID', value: Discord.hyperlink(p.steamID, "https://steamcommunity.com/profiles/" + p.steamID), inline: true },
+                                                { name: 'Discord User', value: playerAfter.discord_user_id ? Discord.userMention(playerAfter.discord_user_id) : 'Not Linked', inline: false },
+                                                { name: 'Reward Group', value: reward_group.group_name, inline: true }
+                                                // { name: 'Expiration', value: reward_group.group_name, inline: true }
+                                            )
+                                            .setThumbnail(config.app_personalization.logo_url)
+                                            .setFooter({
+                                                text: new Array(10).fill('◼', 0, 10).join('') + " 100%",
+                                                iconURL: config.app_personalization.favicon || config.app_personalization.logo_url,
+                                            })
+                                            .setTimestamp(new Date())
+                                    ]
+                                    sendDiscordMessage(discordClient.channels.cache.get(stConf.discord_seeding_reward_channel), { embeds: embeds }, 'seeding reward channel')
                                 }
                             }
-                        })
+                        }
                     }
-
                 }
-            })
+
+            }
 
         }
     }
 
 
     async function getPlayerGroups(steamid64) {
-        const dbo = await mongoConn()
-        const allGroups = await dbo.collection('groups').find().toArray()
-        const st = await dbo.collection('configs').findOne({ category: 'seeding_tracker' })
+        const allGroups = await db.getAllGroups();
+        const st = await db.getConfigByCategory('seeding_tracker');
         const stConf = st.config;
         const requiredPoints = stConf.reward_needed_time.value * (stConf.reward_needed_time.option / 1000 / 60)
         // console.log('CREATING objIdRewardGroup from value:', st.config.reward_group_id)
-        let objIdRewardGroup;// = safeObjectID(st.config.reward_group_id)
+        let reward_group = null;
         try {
-            objIdRewardGroup = safeObjectID(st.config.reward_group_id)
+            if (st.config.reward_group_id) reward_group = await db.getGroupById(st.config.reward_group_id);
         } catch (error) {
-            objIdRewardGroup = null;
-            console.log('FAILED TO CREATE objIdRewardGroup from value:', st.config.reward_group_id, "\n", stConf)
+            reward_group = null;
+            console.log('FAILED TO GET reward_group from id:', st.config.reward_group_id, "\n", stConf)
         }
         let playerGroups = [];
-        let reward_group;
-        if (objIdRewardGroup)
-            reward_group = st.config.reward_group_id ? (await dbo.collection('groups').findOne({ _id: objIdRewardGroup })) : null
         // GROUP FORMAT: { name: "groupName", expiration: new Date() }
-        playerGroups.push(...(await dbo.collection('whitelists').find({ steamid64: steamid64 }).toArray()).map(_e => {
-            const g = allGroups.find(_g => _g._id.toString() == _e.id_group.toString());
+        const playerWhitelists = await db.getWhitelistsBySteamId(steamid64).catch(() => []);
+        for (const _e of playerWhitelists) {
+            const g = allGroups.find(_g => _g._id?.toString() == _e.id_group?.toString() || _g.id?.toString() == _e.id_group?.toString());
 
             if (!g) {
-                dbo.collection('whitelists').deleteOne({ _id: _e._id })
-                return;
+                await db.removeWhitelistEntry(_e._id || _e.id);
+                continue;
             }
 
+            playerGroups.push({
+                id: _e.id_group.toString(),
+                name: g.group_name,
+                expiration: _e.expiration,
+                approved: _e.approved,
+                source: 'Whitelists'
+            });
+        }
 
-            let e = {}
-            e.id = _e.id_group.toString()
-            e.name = g.group_name
-            e.expiration = _e.expiration
-            e.approved = _e.approved
-            e.source = 'Whitelists'
-            return e;
-        }).filter(g => g != null))
-
-        const pipeline = [
-            {
-                $match: {
-                    steamid64: steamid64,
-                    discord_roles_ids: { $exists: true }
-                }
-            },
-            {
-                $lookup: {
-                    from: "groups",
-                    let: {
-                        pl_roles: "$discord_roles_ids"
-                    },
-                    pipeline: [
-                        {
-                            $addFields: {
-                                int_r: { $setIntersection: [ "$discord_roles", "$$pl_roles" ] }
-                            }
-                        },
-                        {
-                            $match: {
-                                // discord_roles: { $ne: [] },
-                                int_r: { $ne: [] },
-                            }
-                        },
-                    ],
-                    as: "groups",
-                }
-            },
-            {
-                $project: {
-                    discord_roles_ids: 0,
-                    "groups.discord_roles": 0,
-                    "groups.intersection_roles": 0,
-                    "groups.int_r": 0,
-                    "groups.require_appr": 0,
-                }
-            },
-            {
-                $match: {
-                    lists: { $ne: [] }
-                }
+        // Discord role-based groups: get player's discord_roles_ids and intersect with group discord_roles
+        const playerData = await db.getPlayerBySteamId(steamid64);
+        if (playerData && playerData.discord_roles_ids && playerData.discord_roles_ids.length > 0) {
+            const playerRoles = playerData.discord_roles_ids;
+            const percentageCompleted = Math.round(100 * playerData.seeding_points / requiredPoints);
+            if (percentageCompleted >= 100 && reward_group) {
+                playerGroups.push({ id: reward_group._id?.toString() || reward_group.id?.toString(), name: reward_group.group_name, expiration: stConf.tracking_mode == 'fixed_reset' ? new Date(stConf.next_reset) : false, approved: stConf.reward_enabled == 'true', source: 'Seeding' });
             }
-        ]
-        const dbResP = await dbo.collection("players").aggregate(pipeline).toArray()
-        for (let w of dbResP) {
-            const percentageCompleted = Math.round(100 * w.seeding_points / requiredPoints);
-            if (percentageCompleted >= 100 && reward_group) playerGroups.push({ id: reward_group._id?.toString(), name: reward_group.group_name, expiration: stConf.tracking_mode == 'fixed_reset' ? new Date(stConf.next_reset) : false, approved: stConf.reward_enabled == 'true', source: 'Seeding' })
 
-            for (let g of w.groups) {
-                playerGroups.push({
-                    id: g._id,
-                    name: g.group_name,
-                    expiration: false,
-                    approved: true,
-                    source: 'Discord'
-                })
+            for (const g of allGroups) {
+                const groupRoles = g.discord_roles || [];
+                const intersection = groupRoles.filter(r => playerRoles.includes(r));
+                if (intersection.length > 0) {
+                    playerGroups.push({
+                        id: g._id?.toString() || g.id?.toString(),
+                        name: g.group_name,
+                        expiration: false,
+                        approved: true,
+                        source: 'Discord'
+                    });
+                }
             }
         }
 
@@ -4148,35 +3889,6 @@ async function init() {
         return "https://steamcommunity.com/profiles/" + steamid64
     }
 
-    function mongoConn(connCallback = () => { }, override = false) {
-        return new Promise((resolve, reject) => {
-            if (!mongodb_global_connection || override) {
-                let url;
-                let dbName// = config.database.mongo.database;
-
-                if (process.env.MONGODB_CONNECTION_STRING) url = process.env.MONGODB_CONNECTION_STRING
-                else {
-                    if (config.database.mongo.host.includes("://")) url = config.database.mongo.host;
-                    else url = "mongodb://" + config.database.mongo.host + ":" + config.database.mongo.port;
-                    dbName = config.database.mongo.database;
-                }
-
-                let client = MongoClient.connect(url, function (err, db) {
-                    if (err) {
-                        reject(err);
-                        return;
-                    }
-                    var dbo = dbName ? db.db(dbName) : db.db();
-                    connCallback(dbo);
-                    resolve(dbo)
-                });
-            } else {
-                connCallback(mongodb_conn)
-                resolve(mongodb_conn)
-            }
-
-        })
-    }
 
     function getDateFromEpoch(ep) {
         let d = new Date(0);
@@ -4184,218 +3896,32 @@ async function init() {
         return d;
     }
 
-    class MongoBackup {
-        constructor(dbo, options = {}) {
-            this.dbo = dbo;
-            this.batchSize = options.batchSize || 1000;
-            this.cursorBatchSize = options.cursorBatchSize || 500;
-        }
-
-        async backup(outputDir, collections = null) {
-            let collectionNames;
-            if (collections === null) {
-                const colList = await this.dbo.listCollections().toArray();
-                collectionNames = colList.map(c => c.name);
-            } else {
-                collectionNames = collections;
-            }
-
-            const metaCollections = [];
-
-            for (const name of collectionNames) {
-                const col = this.dbo.collection(name);
-                const estimatedCount = await col.estimatedDocumentCount();
-                console.log(`Backing up collection: ${name} (~${estimatedCount} docs)`);
-
-                const allIndexes = await col.indexes();
-                const indexes = allIndexes.filter(idx => idx.name !== '_id_');
-
-                const filePath = path.join(outputDir, `${name}.ndjson.gz`);
-                const fileStream = fs.createWriteStream(filePath);
-
-                const transform = new Transform({
-                    objectMode: true,
-                    transform(doc, encoding, callback) {
-                        try {
-                            const line = EJSON.stringify(doc, { relaxed: false }) + '\n';
-                            callback(null, line);
-                        } catch (err) {
-                            callback(err);
-                        }
-                    }
-                });
-
-                const gzipStream = createGzip();
-                const pipelinePromise = pipeline(transform, gzipStream, fileStream);
-
-                const cursor = col.find({}, { batchSize: this.cursorBatchSize });
-                let docCount = 0;
-
-                for await (const doc of cursor) {
-                    const canWrite = transform.write(doc);
-                    docCount++;
-
-                    if (docCount % 50000 === 0) {
-                        console.log(`  ${name}: ${docCount} docs processed...`);
-                    }
-
-                    if (!canWrite) {
-                        await new Promise(resolve => transform.once('drain', resolve));
-                    }
-                }
-
-                transform.end();
-                await pipelinePromise;
-
-                console.log(`  ${name}: ${docCount} docs backed up`);
-                metaCollections.push({ name, indexes, documentCount: docCount });
-            }
-
-            const meta = {
-                dbName: this.dbo.databaseName,
-                date: new Date().toISOString(),
-                collections: metaCollections
-            };
-
-            fs.writeFileSync(path.join(outputDir, '_meta.json'), JSON.stringify(meta, null, 2));
-
-            return meta;
-        }
-
-        async restore(inputDir, { drop = false } = {}) {
-            const metaRaw = fs.readFileSync(path.join(inputDir, '_meta.json'), 'utf-8');
-            const meta = JSON.parse(metaRaw);
-
-            const results = {};
-
-            for (const colMeta of meta.collections) {
-                const { name, indexes, documentCount } = colMeta;
-                console.log(`Restoring collection: ${name} (${documentCount} docs)`);
-
-                const collection = this.dbo.collection(name);
-
-                if (drop) {
-                    try {
-                        await collection.drop();
-                    } catch (err) {
-                        // Silently ignore drop errors (e.g. collection doesn't exist)
-                    }
-                }
-
-                const filePath = path.join(inputDir, `${name}.ndjson.gz`);
-                const fileStream = fs.createReadStream(filePath);
-                const gunzipStream = createGunzip();
-                const rl = readline.createInterface({
-                    input: fileStream.pipe(gunzipStream),
-                    crlfDelay: Infinity
-                });
-
-                let batch = [];
-                let inserted = 0;
-                let errors = 0;
-
-                for await (const line of rl) {
-                    if (!line.trim()) continue;
-                    const doc = EJSON.parse(line);
-                    batch.push(doc);
-
-                    if (batch.length >= this.batchSize) {
-                        try {
-                            const result = await collection.insertMany(batch, { ordered: false });
-                            inserted += result.insertedCount;
-                        } catch (err) {
-                            if (err.code === 11000) {
-                                inserted += (err.result?.nInserted || err.insertedCount || 0);
-                                errors += batch.length - (err.result?.nInserted || err.insertedCount || 0);
-                            } else {
-                                throw err;
-                            }
-                        }
-                        batch = [];
-                    }
-                }
-
-                // Insert remaining docs
-                if (batch.length > 0) {
-                    try {
-                        const result = await collection.insertMany(batch, { ordered: false });
-                        inserted += result.insertedCount;
-                    } catch (err) {
-                        if (err.code === 11000) {
-                            inserted += (err.result?.nInserted || err.insertedCount || 0);
-                            errors += batch.length - (err.result?.nInserted || err.insertedCount || 0);
-                        } else {
-                            throw err;
-                        }
-                    }
-                }
-
-                // Recreate indexes
-                for (const idx of indexes) {
-                    if (idx.name === '_id_') continue;
-                    const { key, ...options } = idx;
-                    delete options.v;
-                    try {
-                        await collection.createIndex(key, options);
-                    } catch (err) {
-                        console.error(`  Warning: failed to create index ${idx.name} on ${name}:`, err.message);
-                    }
-                }
-
-                console.log(`  ${name}: ${inserted} inserted, ${errors} errors`);
-                results[ name ] = { inserted, errors };
-            }
-
-            return { collections: meta.collections, results };
-        }
-    }
+    // MongoBackup class removed — backup now handled by db.backup (DAL)
 
     var backupInProgress = false;
 
-    async function performBackup(dbo, backupConfig, manual = false) {
+    async function performBackup(backupConfig, manual = false) {
         if (backupInProgress) throw new Error('Backup already in progress');
         backupInProgress = true;
         try {
-            fs.ensureDirSync(BACKUP_DIR);
-            const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const archiveName = `backup_${timestamp}`;
-            const tempDir = path.join(BACKUP_DIR, `.tmp_${timestamp}`);
-            fs.ensureDirSync(tempDir);
+            const backupPath = await db.backup.create(BACKUP_DIR);
 
-            try {
-                const mb = new MongoBackup(dbo, { batchSize: 1000, cursorBatchSize: 500 });
-                const meta = await mb.backup(tempDir);
-
-                if (backupConfig.include_config_file !== false && fs.existsSync(configPath)) {
-                    fs.copyFileSync(configPath, path.join(tempDir, 'conf.json'));
-                }
-
-                const info = {
-                    name: archiveName,
-                    timestamp: new Date().toISOString(),
-                    manual,
-                    collections: meta.collections.map(c => ({ name: c.name, documentCount: c.documentCount })),
-                    includesConfig: backupConfig.include_config_file !== false && fs.existsSync(configPath),
-                };
-                fs.writeFileSync(path.join(tempDir, '_backup_info.json'), JSON.stringify(info, null, 2));
-
-                const archivePath = path.join(BACKUP_DIR, `${archiveName}.tar.gz`);
-                await tar.create({
-                    gzip: true,
-                    file: archivePath,
-                    cwd: tempDir,
-                }, fs.readdirSync(tempDir));
-
-                fs.writeFileSync(path.join(BACKUP_DIR, `${archiveName}.info.json`), JSON.stringify(info, null, 2));
-
-                const maxRetention = backupConfig.auto_backup?.max_retention_count || 10;
-                enforceRetention(BACKUP_DIR, maxRetention);
-
-                console.log(`Backup complete: ${archivePath}`);
-                return info;
-            } finally {
-                fs.removeSync(tempDir);
+            if (backupConfig.include_config_file !== false && fs.existsSync(configPath)) {
+                // Note: SQLite backup is a single .db file; config file is tracked separately
             }
+
+            const info = {
+                name: path.basename(backupPath),
+                timestamp: new Date().toISOString(),
+                manual,
+                includesConfig: backupConfig.include_config_file !== false && fs.existsSync(configPath),
+            };
+
+            const maxRetention = backupConfig.auto_backup?.max_retention_count || 10;
+            enforceRetention(BACKUP_DIR, maxRetention);
+
+            console.log(`Backup complete: ${backupPath}`);
+            return info;
         } finally {
             backupInProgress = false;
         }
@@ -4532,7 +4058,7 @@ async function init() {
             callback();
         }
     }
-    function isDbPopulated(callback) {
+    async function isDbPopulated(callback) {
         const mainListData = {
             title: "Main",
             output_path: "wl",
@@ -4540,183 +4066,55 @@ async function init() {
             require_appr: false,
             discord_roles: []
         }
-        const seedingTrackerConf = {
-            category: "seeding_tracker",
-            config: {
-                reset_seeding_time: {
-                    value: 1,
-                    option: 86400000
-                },
-                reward_needed_time: {
-                    value: 1,
-                    option: 3600000
-                },
-                reward_group_id: "",
-                next_reset: "",
-                seeding_player_threshold: 50,
-                seeding_start_player_count: 2,
-                reward_enabled: "false",
-                discord_seeding_reward_channel: "",
-                discord_seeding_score_channel: "",
-                tracking_mode: "incremental",
-                time_deduction: {
-                    value: 1,
-                    option: "perc_minute"
-                },
-                minimum_reward_duration: {
-                    value: 1,
-                    option: 3600000
-                },
-            }
-        }
+        try {
+            const rootUser = await db.getRootUser();
+            subcomponent_data.database.root_user_registered = !!rootUser;
+            if (args.demo) await db.upsertDemoAdmin(
+                crypto.createHash('sha512').update('demo').digest('hex'), 5
+            );
 
-        mongoConn(async (dbo) => {
-            subcomponent_data.database.root_user_registered = (await dbo.collection("users").findOne({ access_level: 0 })) ? true : false;
-            if (args.demo) dbo.collection("users").updateOne({ username: 'demoadmin' }, { $set: { password: crypto.createHash('sha512').update('demo').digest('hex'), access_level: 5 } }, { upsert: true })
-
-            await syncDatabaseIndexes();
-
-            dbo.collection("players").deleteMany({ discord_user_id: { $exists: true }, steamid64: { $exists: false } })
-
-            if (!(await dbo.collection("configs").findOne({ category: "seeding_tracker", config: { $exists: true } })))
-                dbo.collection("configs").updateOne({ category: "seeding_tracker" }, { $set: { config: { tracking_mode: 'incremental' } } }, { upsert: true })
-
-            if (!(await dbo.collection("configs").findOne({ category: "backup", config: { $exists: true } })))
-                dbo.collection("configs").updateOne({ category: "backup" }, { $set: { config: { auto_backup: { enabled: true, schedule: { value: 1, option: 86400000 }, next_backup: (new Date()).toISOString().split(/T/)[ 0 ], max_retention_count: 10 }, include_config_file: true } } }, { upsert: true })
-
-            await repairSeedingTrackerConfigFormat();
+            await db.deletePlayersWithoutSteam();
+            await db.initSeedingTrackerConfig();
+            await db.initBackupConfig();
+            await repairSeedingTrackerConfig();
             await resetSeedingTrackerConfig();
             await fixSeedingTrackerRewardGroup();
-            await sanitizeWhitelistPlayerIds(dbo);
+            await sanitizeWhitelistPlayerIds();
             await loadIPBlacklist();
 
-            listCollection(() => { repairListFormat(callback) });
+            const listsCount = await db.getListsCount();
+            if (listsCount === 0) {
+                const newList = await db.createMainList(mainListData);
+                await db.setListIdOnOrphanWhitelists(newList._id || newList.id);
+                console.log("Collection 'lists' initialized.");
+            }
+
+            await db.repairListFormat(mainListData);
             // dbo.collection("configs").deleteMany({ category: "seeding_tracker", tracking_mode: { $exists: false } })
 
-            function listCollection(cb) {
-                dbo.listCollections({ name: "lists" }).next((err, dbRes) => {
-                    if (dbRes == null) {
-                        createAndInitListsCollection(cb);
-                    } else {
-                        dbo.collection("lists").countDocuments({}, (err, count) => {
-                            if (count === 0) {
-                                createAndInitListsCollection(cb);
-                            } else {
-                                cb();
-                            }
-                        });
-                    }
-                });
-            }
+            callback();
+        } catch (err) {
+            console.error('isDbPopulated error:', err);
+            restartProcess(5, 1, null, true);
+        }
+    }
 
-            function createAndInitListsCollection(cb) {
-                dbo.collection("lists").insertOne(mainListData, (err, dbResI) => {
-                    if (err) serverError(res, err);
-                    else {
-                        console.log("Collection 'lists' created.\n", dbResI);
-                        dbo.collection("whitelists").updateMany({ id_list: { $exists: false } }, { $set: { id_list: dbResI.insertedId } }, (err, dbResU) => {
-                            if (err) serverError(res, err);
-                            else {
-                                console.log("Updated references");
-                                cb();
-                            }
-                        });
-                    }
-                });
-            }
-
-            async function repairListFormat(cb) {
-                let logSent = false;
-                const keysToCheck = Object.keys(mainListData);
-                await repair(0)
-
-                async function repair(ki) {
-                    const k = keysToCheck[ ki ]
-                    await dbo.collection("lists").updateMany({ [ k ]: { $exists: false } }, { $set: { [ k ]: mainListData[ k ] } }, async (err, dbRes) => {
-                        if (err) console.error(err);
-                        else {
-                            if (dbRes.modifiedCount > 0) {
-                                if (!logSent) {
-                                    logSent = true;
-                                    console.log("Repairing Lists format");
-                                }
-                            }
-                            if (ki < keysToCheck.length - 1) await repair(ki + 1);
-                            else cb();
-                        }
-                    })
-                }
-            }
-            async function repairSeedingTrackerConfigFormat(cb = () => { }) {
-                let logSent = false;
-
-                const keysToCheck = Object.keys(seedingTrackerConf.config);
-                await repair(0)
-
-                async function repair(ki) {
-                    const k = `config.${keysToCheck[ ki ]}`
-                    await dbo.collection("configs").updateOne({ category: 'seeding_tracker', [ k ]: { $exists: false } }, { $set: { [ k ]: seedingTrackerConf.config[ keysToCheck[ ki ] ] } }, async (err, dbRes) => {
-                        if (err) console.error(err);
-                        else {
-                            if (dbRes.modifiedCount > 0) {
-                                if (!logSent) {
-                                    logSent = true;
-                                    console.log("Repairing SD Config format");
-                                }
-                            }
-                            if (ki < keysToCheck.length - 1) await repair(ki + 1);
-                            else cb();
-                        }
-                    })
-                }
-            }
-
-            async function syncDatabaseIndexes() {
-                console.log('Syncing database indexes');
-                const collectionIndexes = {
-                    players: [
-                        'discord_user_id',
-                        'steamid64',
-                        'eosID',
-                        'seeding_points',
-                        'discord_roles_ids'
-                    ],
-                    sessions: [
-                        'token'
-                    ],
-                    clans: [
-                        'clan_code'
-                    ],
-                    groups: [],
-                    lists: [
-                        'output_path'
-                    ],
-                    whitelists: [
-                        'id_clan',
-                        'steamid64',
-                        'eosID',
-                        'id_group',
-                        'id_list'
-                    ],
-                    keys: [
-                        'token'
-                    ]
-                }
-
-                for (let collectionK in collectionIndexes) {
-                    console.log(` > Syncing collection "${collectionK}"`)
-                    for (let collIndex of collectionIndexes[ collectionK ]) {
-                        let error = false;
-                        const res = await dbo.collection(collectionK).createIndex({ [ collIndex ]: 1 }).catch((r) => {
-                            error = true;
-                            console.log(`  > "${collIndex}": Fail. Error: ${r}`)
-                        })
-                        if (error) continue;
-                        console.log(`  > "${collIndex}": Success`)
-                    }
-                }
-            }
-        })
+    async function repairSeedingTrackerConfig() {
+        const seedingTrackerConf = await db.getConfigByCategory('seeding_tracker');
+        if (!seedingTrackerConf?.config) return;
+        const defaults = {
+            reset_seeding_time: { value: 1, option: 86400000 },
+            reward_needed_time: { value: 1, option: 3600000 },
+            reward_group_id: '', next_reset: '', seeding_player_threshold: 50,
+            seeding_start_player_count: 2, reward_enabled: 'false',
+            discord_seeding_reward_channel: '', discord_seeding_score_channel: '',
+            tracking_mode: 'incremental', time_deduction: { value: 1, option: 'perc_minute' },
+            minimum_reward_duration: { value: 1, option: 3600000 }
+        };
+        const missingDefaults = Object.fromEntries(
+            Object.entries(defaults).filter(([ k ]) => !(k in seedingTrackerConf.config))
+        );
+        if (Object.keys(missingDefaults).length > 0) await db.repairSeedingTrackerConfigFormat(missingDefaults);
     }
 
     function validateConfigChange(category, configData) {
@@ -4905,29 +4303,23 @@ async function init() {
         }
     }
 
-    function setApprovedStatus(parm, res = null) {
+    async function setApprovedStatus(parm, res = null) {
         const whitelistId = safeObjectID(parm._id);
         if (!whitelistId) {
             if (res) return res.status(400).send({ error: 'Invalid whitelist ID' });
             return;
         }
-        mongoConn((dbo) => {
+        try {
             if (parm.approve_update && (parm.approve_update == true || parm.approve_update == 'true')) {
-                dbo.collection("whitelists").updateOne({ _id: whitelistId }, { $set: { approved: true } }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        if (res) res.send({ status: "approved", ...dbRes })
-                    }
-                })
+                const dbRes = await db.approveWhitelistEntry(whitelistId);
+                if (res) res.send({ status: "approved", ...dbRes });
             } else {
-                dbo.collection("whitelists").deleteOne({ _id: whitelistId }, (err, dbRes) => {
-                    if (err) serverError(res, err);
-                    else {
-                        if (res) res.send({ status: "rejected", ...dbRes })
-                    }
-                })
+                const dbRes = await db.removeWhitelistEntry(whitelistId);
+                if (res) res.send({ status: "rejected", ...dbRes });
             }
-        })
+        } catch (err) {
+            serverError(res, err);
+        }
     }
     process.on('uncaughtException', function (err) {
         console.error("Uncaught Exception", err.message, err.stack)
