@@ -4599,7 +4599,7 @@ async function init() {
                             {
                                 steamid64: { $nin: players.map(p => p.steamID) },
                                 $or: [
-                                    { latest_seeding_activity: { $lt: pointDeductionDateThreshold } },
+                                    { latest_seeding_activity: { $not: { $gte: pointDeductionDateThreshold } } },
                                     { seeding_points: { $lt: requiredPoints } }
                                 ]
                             },
