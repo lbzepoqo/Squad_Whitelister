@@ -2874,7 +2874,10 @@ async function init() {
                 const steamIDs = req.sanitizedBody.steamIDs
                 const mode = req.sanitizedBody.incremental ? '$inc' : '$set'
                 const points = req.sanitizedBody.points
-                const updData = await dbo.collection("players").updateMany({ steamid64: { $in: steamIDs } }, { [ mode ]: { seeding_points: points } })
+                const updateOp = mode === '$set'
+                    ? { $set: { seeding_points: points, latest_seeding_activity: new Date() } }
+                    : { $inc: { seeding_points: points }, $set: { latest_seeding_activity: new Date() } };
+                const updData = await dbo.collection("players").updateMany({ steamid64: { $in: steamIDs } }, updateOp)
                     .catch(err => {
                         res.sendStatus(500);
                         return;
